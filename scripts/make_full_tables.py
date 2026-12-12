@@ -21,7 +21,7 @@ out = ["# Complete experiment tables", "",
        "- *Proof verification, off-chain*: arkworks, summed over the run's proofs; not part of end-to-end time.",
        "- *EVM execution*: revm time for the wallet transaction(s), which include on-chain proof verification.",
        "- *End-to-end*: first submission to the bundler until the last wallet transaction is committed.",
-       "- *Peak heap*: allocator high-water mark of the process during the run.", "",
+       "- *Peak heap*: allocator high-water mark of the whole process during the run. It includes the simulated chain, whose storage grows from run to run, so it is an upper bound for the bundler and prover.", "",
        "## Means over 30 runs", "",
        "| config | source | N | total gas | gas/op | ± 95% CI | proof generation (ms) | proof verification, off-chain (ms) | "
        "EVM execution (ms) | end-to-end (ms, mean ± sd) | peak heap (MiB, max) |",

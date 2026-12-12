@@ -180,13 +180,17 @@ R_{\mathrm{cur}}=\{(x,w): s_i=x_i^2\ (i=1..5),\ v=1\}.
 \end{equation}
 The circuit has 6 R1CS constraints and 5 public inputs. The setup is circuit-specific and single-party, from a fixed seed (development only).
 
-\textbf{Guarantees.} By knowledge soundness, a valid proof is bound to exactly $(d,p,v{=}1)$: it does not verify for any other digest. This binding comes from the verifying key's $IC$ terms. \textbf{Non-guarantees.} The witness can be computed from $x$, so \emph{anyone holding the (public) proving key can prove any digest}. The proof therefore does not show that any signature was checked. Signature validity rests on the bundler's off-chain FIPS~204 verification. Groth16 proofs are also malleable, so different proof bytes can verify for the same statement.
+\textbf{Why these inputs and constraints.} The wallet computes $d$ itself from the operations it executes, so $d$ must be public; a 256-bit digest does not fit in one element of $\mathbb{F}_r$, hence two limbs. $p$ names the check the prover claims to have run (in a zkVM design, the guest image), and $v$ is the claimed result. The squares $s_i=x_i^2$ have no security role. They only give each input a constraint with a witness variable; $s_i$ is neither secret nor derived from a signature. No part of ML-DSA verification ($pk$, $\sigma$ or any intermediate value) is an input or a witness, so the circuit does \emph{not} establish that the ML-DSA result is correct: $v=1$ is the prover's claim, not a checked fact.
+
+\textbf{Guarantees.} By knowledge soundness, a valid proof is bound to exactly $(d,p,v{=}1)$: it does not verify for any other digest. This binding comes from the verifying key's $IC$ terms. \textbf{Non-guarantees.} The witness can be computed from $x$, so \emph{anyone holding the (public) proving key can prove any digest}. The proof therefore does not show that any signature was checked. It acts as an integrity tag on the batch, not as an authentication of the users. Signature validity rests on the bundler's off-chain FIPS~204 verification. Groth16 proofs are also malleable, so different proof bytes can verify for the same statement.
+
+\textbf{What the batch proof covers.} One proof covers one digest $d$ of $N$ ordered operation hashes. It does not prove the $N$ signatures. The bundler verifies each $\sigma_i$ natively before batching and drops any operation that fails; the signatures are then discarded and never reach the circuit or the chain. On-chain, the wallet checks key and nonce per operation, recomputes every $h_i$ and then $d$, so a batch altered after proving no longer matches its proof and reverts as a whole. This stops changes by anyone who reuses the proof. It does not stop a malicious submitter, who can edit the batch and prove it again.
 
 \textbf{Why the on-chain cost is still representative.} Groth16 verification cost depends on the number of public inputs, not on circuit size. A zkVM receipt wrapped in Groth16 with the same five-input interface costs the same on-chain. Its proving cost, however, is entirely different (Section~\ref{sec:offchain}).
 
-\textbf{Trust model.} Signature validity: the bundler. Key binding, replay protection, batch integrity: the wallet on-chain, no trust needed. Digest binding: Groth16 soundness and the setup. The BN254 layer is classical, so a quantum adversary could forge receipts~\cite{risczero2026security}. With $R_{\mathrm{cur}}$ this changes nothing, because forging is already easy. It does matter for the future zkVM design.
+\textbf{Trust model.} Enforced on-chain without trust: each operation names the key registered for its sender, and no operation executes twice. Enforced by Groth16 soundness and the setup: the executed batch is the one the proof was made for. Trusted to the bundler: the users signed that batch. The BN254 layer is classical, so a quantum adversary could forge receipts~\cite{risczero2026security}. With $R_{\mathrm{cur}}$ this changes nothing, because forging is already easy. It does matter for the future zkVM design.
 
-\textbf{Replay protection} has four layers. (1)~\emph{Statement binding}: the proof binds $d$, and $d$ binds every $h_i$, so any edit, reordering, removal, addition or duplication invalidates it. (2)~\emph{Cross-chain}: $h$ contains the chain id, which the wallet takes from \texttt{CHAINID}. (3)~\emph{Cross-contract}: $h$ contains the wallet address, which the wallet takes from \texttt{ADDRESS}. (4)~\emph{Same-operation replay}: the wallet consumes the nonce. Layer~(4) is required because a re-randomised proof is a new, valid proof for the same statement (tested in Section~\ref{sec:security}).
+\textbf{Replay protection} has four layers. (1)~\emph{Statement binding}: the proof binds $d$, and $d$ binds every $h_i$, so any edit, reordering, removal or addition needs a new proof. (2)~\emph{Cross-chain}: $h$ contains the chain id, which the wallet takes from \texttt{CHAINID}. (3)~\emph{Cross-contract}: $h$ contains the wallet address, which the wallet takes from \texttt{ADDRESS}. (4)~\emph{Same-operation replay}: the wallet contract requires $\mathit{nonce}[sender]=nonce$ and stores $nonce+1$, so an executed operation can never pass again. Layer~(4) is enforced by contract storage, not by the bundler, whose own record of seen operations is only an early filter. It is required because a re-randomised proof is a new, valid proof for the same statement. It holds even against an attacker who holds the proving key (tested in Section~\ref{sec:security}).
 
 \textbf{Target relation (future work).} $R_{\mathrm{ML\text{-}DSA}}$ takes $x=(d,\mathit{imageID})$ and witness $(pk_i,\sigma_i,h_i)_{i\le N}$, and holds iff $d=\mathrm{keccak}(h_1\|\cdots\|h_N)$ and $\textsc{ML-DSA.Verify}(pk_i,h_i,\sigma_i)=1$ for all $i$. Executed in a zkVM and wrapped in Groth16, it keeps the same on-chain interface and removes the bundler from the trust model.
 
@@ -200,7 +204,7 @@ All contracts run on revm~14.0.3 with Cancun gas rules~\cite{revm}, with state c
 \item \textbf{A2}: off-chain verification plus one Groth16 receipt and one wallet transaction per operation.
 \item \textbf{A3}: as A2, but one receipt and one transaction per batch of $N$.
 \end{itemize}
-A1--A3 run through the same bundler and wallet code and differ only in how the batch is authorised. For each configuration and $N\in\{1,2,4,\dots,256\}$ we discard 3 warm-up runs and keep \Repeats. Every run uses fresh ML-DSA-44 accounts registered with nonce~1. Statistics are the mean, standard deviation, median, p95 and a 95\% Student-$t$ confidence interval. Hardware and software versions are listed in the Appendix.
+A1--A3 run through the same bundler and wallet code and differ only in how the batch is authorised. For each configuration and $N\in\{1,2,4,\dots,256\}$ we discard 3 warm-up runs and keep \Repeats. Every run uses fresh ML-DSA-44 accounts registered with nonce~1. All values for A1--A3 and for the executed baselines A0$'$ and A0$''$ are measured on the implementation. Only A0 is a model, and only Section~\ref{sec:offchain} uses projected proving times. Statistics are the mean, standard deviation, median, p95 and a 95\% Student-$t$ confidence interval. Hardware and software versions are listed in the Appendix.
 
 \subsection{Gas per operation and batching}
 \begin{figure}[t]
@@ -227,11 +231,11 @@ A1--A3 run through the same bundler and wallet code and differ only in how the b
 \caption{Measured gas per operation vs.\ batch size (mean of \Repeats\ runs; the 95\% CIs are narrower than the markers).}\label{fig:gas}
 \end{figure}
 
-Fig.~\ref{fig:gas} and Table~\ref{tab:sweep} show the batch sweep. A single-operation Q-EVM transaction costs \SingleOpGas\ gas. About 181k of this is the fixed pairing check, and the rest is the five \texttt{ecMul}/\texttt{ecAdd} calls, the calldata, and the wallet's per-operation storage reads and write. With batching, the fixed cost is shared: gas per operation falls to \BatchEightGas\ at $N=8$ and \BatchMaxGas\ at $N=\BatchMaxN$. It approaches the per-operation floor set by the wallet's two cold storage reads, one storage write, operation-hash recomputation and 128 bytes of calldata. The attestation wallet (A1) reaches \AttestMaxGas\ gas per operation at the same $N$.
+Fig.~\ref{fig:gas} and Table~\ref{tab:sweep} show the batch sweep. A single-operation Q-EVM transaction costs \SingleOpGas\ gas. About 181k of this is the fixed pairing check, and the rest is the five \texttt{ecMul}/\texttt{ecAdd} calls, the calldata, and the wallet's per-operation storage reads and write. With batching, the total gas of the batch transaction grows from \TotalGasOne\ at $N=1$ to only \TotalGasMax\ at $N=\BatchMaxN$, because the fixed cost is shared: gas per operation falls to \BatchEightGas\ at $N=8$ and \BatchMaxGas\ at $N=\BatchMaxN$. It approaches the per-operation floor set by the wallet's two cold storage reads, one storage write, operation-hash recomputation and 128 bytes of calldata. The attestation wallet (A1) reaches \AttestMaxGas\ gas per operation at the same $N$.
 
 \begin{table}[t]
 \centering
-\caption{A3 (Q-EVM) gas per operation vs.\ $N$; reduction relative to the native baseline\ifexecbaseline\ (model and executed)\fi.}\label{tab:sweep}
+\caption{A3 (Q-EVM) total gas per batch and gas per operation vs.\ $N$; reduction relative to the native baseline\ifexecbaseline\ (model and executed)\fi.}\label{tab:sweep}
 \scriptsize
 \resizebox{\columnwidth}{!}{\input{tables/sweep_gas.tex}}
 \end{table}
@@ -254,7 +258,7 @@ With the current binding circuit, A2/A3 and A1 have the same trust assumption (t
 \end{table}
 
 \subsection{Native baseline: modelled vs.\ executed}
-The earlier draft compared measured Q-EVM gas against a \emph{modelled} native cost (about 2.8M gas, from an opcode model calibrated to a published estimate), so the two sides of the comparison were obtained by different methods. We now report both a model and executed baselines. The model is computed on the same keys and signatures as the experiments (A0, \NativeModel\ gas).
+The earlier draft compared measured Q-EVM gas against a \emph{modelled} native cost (about 2.8M gas, from an opcode model), so the two sides of the comparison were obtained by different methods. We now report both a model and executed baselines. The model counts cryptographic operations and prices them with opcode costs; it executes nothing, and its Keccak cost is calibrated to the earlier 2.8M estimate, for which we found no published measurement. It is evaluated on the same keys and signatures as the experiments (A0, \NativeModel\ gas) and is shown for reference only; our savings are stated against the executed verifiers.
 \ifexecbaseline
 In addition, we \emph{executed} two versions of the open-source ZKNox NIST ML-DSA-44 verifier~\cite{zknox2026ethdilithium} on the \emph{same} revm chain and hard fork, with the same 100 FIPS~204 keys, messages and signatures (Table~\ref{tab:native}):
 \begin{itemize}
@@ -274,11 +278,11 @@ An executed baseline (a third-party Solidity verifier run on the same chain) cou
 \fi
 
 \subsection{Time, latency and memory}
-Table~\ref{tab:time} reports wall-clock times. Off-chain FIPS~204 verification takes \MldsaVerifyMsPerOp\,ms per signature. Proving the binding circuit takes \ProveMsOne\,ms, independent of $N$, because the circuit is fixed. End-to-end bundler time, from the first submission until the batch is committed on-chain, is \EtoEMsOne\,ms for $N=1$ and \EtoEMsMax\,ms for $N=\BatchMaxN$ (\EtoEPerOpMax\,ms per operation). Peak heap stays below \HeapMax\,MiB. These times describe the \emph{current} system and are not the cost of proving ML-DSA (Section~\ref{sec:offchain}).
+Table~\ref{tab:time} reports wall-clock times. Off-chain FIPS~204 verification takes \MldsaVerifyMsPerOp\,ms per signature. Proving the binding circuit takes \ProveMsLow--\ProveMsHigh\,ms at every $N$ (A3), because the circuit is fixed. Verifying that proof takes \ProofVerifyMsOne\,ms off-chain (arkworks), also independent of $N$; executing the whole wallet transaction on revm, including on-chain proof verification, takes \EvmExecMsOne\,ms at $N=1$ and \EvmExecMsMax\,ms at $N=\BatchMaxN$. End-to-end bundler time, from the first submission until the batch is committed on-chain, is \EtoEMsOne\,ms for $N=1$ and \EtoEMsMax\,ms for $N=\BatchMaxN$ (\EtoEPerOpMax\,ms per operation). Peak heap of the whole process is at most \HeapMax\,MiB for A3; this includes the simulated chain, so it is an upper bound for the bundler and prover. These times describe the \emph{current} system and are not the cost of proving ML-DSA (Section~\ref{sec:offchain}).
 
 \begin{table*}[t]
 \centering
-\caption{Off-chain time and memory (mean of \Repeats\ runs; laptop, see Appendix). ``Authorise'' is Groth16 proving of the binding circuit (A2/A3) or ECDSA signing (A1).}\label{tab:time}
+\caption{Off-chain time and memory (mean of \Repeats\ runs; laptop, see Appendix). ``Authorise'' is Groth16 proving of the binding circuit (A2/A3) or ECDSA signing (A1). ``Proof verify'' is off-chain Groth16 verification, summed over all proofs of the run and not part of the end-to-end time; on-chain verification is included in ``EVM exec''.}\label{tab:time}
 \small
 \input{tables/time_memory.tex}
 \end{table*}
@@ -306,7 +310,7 @@ We ran \SecCases\ cases through the real pipeline: bundler validation, off-chain
 \end{itemize}
 \SecPass/\SecCases\ cases behave as expected. Unit tests additionally cover a $\mathbb{G}_2$ point outside the subgroup, public inputs $\ge r$, and full rollback of a failed batch.
 
-The \emph{negative control} is an unsigned operation with a proof made directly from the public proving key, and the wallet \emph{accepts} it. It documents the remaining trust assumption of Section~\ref{sec:proof}, and must flip to \emph{rejected} once ML-DSA is proven inside a zkVM. A rejected proof makes the precompile call consume all the gas it was given (about 29M in our runs), which the submitter pays. Bundlers must therefore simulate before submitting, as ERC-4337 bundlers already do.
+The \emph{negative control} is an unsigned operation with a proof made directly from the public proving key, and the wallet \emph{accepts} it. A unit test shows the same for an edited operation: the old proof is rejected, but a new proof for the edited operation is accepted. An operation that has already executed is rejected even with a new proof. The negative control documents the remaining trust assumption of Section~\ref{sec:proof}, and must flip to \emph{rejected} once ML-DSA is proven inside a zkVM. A rejected proof makes the precompile call consume all the gas it was given (about 29M in our runs), which the submitter pays. Bundlers must therefore simulate before submitting, as ERC-4337 bundlers already do.
 
 \begin{table}[t]
 \centering
@@ -340,10 +344,11 @@ The \emph{negative control} is an unsigned operation with a proof made directly 
 Moving ML-DSA verification off-chain and authorising batches with a succinct receipt reduces the on-chain cost of a post-quantum account from \NativeExec--\NativeExecMain\ gas per signature (executed Solidity verifiers) to \SingleOpGas\ gas for one operation and \BatchMaxGas\ gas per operation at $N=\BatchMaxN$. The wallet enforces key binding and replay protection on-chain. The price is off-chain infrastructure, latency, and, in the current implementation, trust in the bundler for signature validity. The key next step is to remove that trust with a zkVM proof of ML-DSA verification, at a proving cost that our analysis shows to be economically acceptable for batched, high-value settlement.
 
 \appendix[Reproducibility]
-The code, results and scripts are available at~\cite{qevmrepo}.
+The code, results and scripts are available at~\cite{qevmrepo} under the Apache-2.0 licence. The batch sweep and ablation were run from a clean checkout of the commit recorded in \texttt{env.json}.
 \begin{itemize}
-\item \emph{Hardware:} AMD Ryzen~5 5500U (6 cores, 12 threads), 8\,GB RAM, no discrete GPU. Windows~11 host; runs inside a Debian~12 container (Docker 29.8.1), about 1.9\,GB of RAM visible.
-\item \emph{Software:} Rust 1.100.0; revm 14.0.3 (Cancun); pqcrypto-mldsa 0.1.2~\cite{pqcryptomldsa}; ark-groth16/ark-bn254 0.4.0~\cite{arkworks}; k256 0.13.4; all versions pinned in \texttt{Cargo.lock}. Baseline: ZKNox ETHDILITHIUM at commit \texttt{f9f4fe1}, compiled with solc 0.8.30 (\texttt{--optimize-runs 10000 --evm-version cancun}).
+\item \emph{Hardware:} AMD Ryzen~5 5500U (6 cores, 12 threads), 8\,GB RAM, no discrete GPU. Windows~11 host; runs inside a Debian~12 container (Docker 29.8.1), about 1.9\,GB of RAM visible. Idle containers of another project were running. An earlier run without a recorded clean commit gave the same gas to within 5 gas per operation and end-to-end times 10--40\% lower, so absolute times are only indicative.
+\item \emph{Software:} Rust 1.100.0; revm 14.0.3 (Cancun); pqcrypto-mldsa 0.1.2~\cite{pqcryptomldsa}; ark-groth16/ark-bn254 0.4.0~\cite{arkworks}; k256 0.13.4; all versions pinned in \texttt{Cargo.lock}.
+\item \emph{Native baselines:} ZKNox ETHDILITHIUM, compiled with solc 0.8.30 for Cancun. Primary (optimised): branch \texttt{exp/packed-verifier}, commit \texttt{f85ca80}, \texttt{--via-ir --optimize-runs 1000000}. Main branch: commit \texttt{f9f4fe1}, \texttt{--optimize-runs 10000}.
 \item \emph{Commands:} \texttt{qevm-cli security-report}, \texttt{qevm-cli experiment --repeats 30}, \texttt{scripts/native-baseline.sh}; tables are generated by \texttt{scripts/make\_paper\_tables.py}.
 \item \emph{Gas schedule:} EIP-2028 calldata, EIP-1108 BN254 precompiles, EIP-2929 storage access.
 \item \emph{Mainnet context:} block gas limit 60,000,000 as of 2026-11-15.

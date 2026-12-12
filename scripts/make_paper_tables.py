@@ -168,6 +168,8 @@ macros = {
     "RedModelMax": f"{(1 - a3(sizes[-1]) / model_native) * 100:.1f}",
     "ProveMsOne": f"{a3(1, 'prove_ms_mean'):.1f}",
     "ProveMsMax": f"{a3(sizes[-1], 'prove_ms_mean'):.1f}",
+    "ProveMsLow": f"{min(a3(n, 'prove_ms_mean') for n in sizes):.0f}",
+    "ProveMsHigh": f"{max(a3(n, 'prove_ms_mean') for n in sizes):.0f}",
     "ProofVerifyMsOne": f"{a3(1, 'verify_offchain_ms_mean'):.1f}",
     "ProofVerifyMsMax": f"{a3(sizes[-1], 'verify_offchain_ms_mean'):.1f}",
     "EvmExecMsOne": f"{a3(1, 'verify_evm_ms_mean'):.1f}",

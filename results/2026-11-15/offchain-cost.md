@@ -1,5 +1,9 @@
 # Off-chain cost analysis (supervisor point 7)
 
+> **Superseded by [results/2026-12-12](../2026-12-12/).** This run was made from an uncommitted working tree (`d3a74b4-dirty`). It is kept as a second, independent run: gas agrees with the new run to within a few gas per operation.
+>
+> This file also compares against the 2.8M cost model and wrongly says that ML-DSA verification and EVM execution dominate latency; proving is the largest part for small batches. The new report is corrected.
+
 ## What is measured
 
 | N | off-chain ML-DSA verify per op (ms) | binding-circuit Groth16 prove per batch (ms) | end-to-end per op, A3 (ms) | peak heap, A3 (MiB) |

@@ -20,8 +20,8 @@ Legend:
 | Wallet / EntryPoint contract | Implemented, measured | `crates/evm/src/wallet.rs` | Key binding, nonce consumption, on-chain op-hash and digest recomputation, revert-all on failure. Executing the call data is out of scope (identical in every configuration). |
 | Batching (one proof per batch) | Implemented, measured | `crates/bundler` `ProofMode::Batch` | Gas per op includes the per-op storage and calldata the wallet needs. |
 | ECDSA attestation wallet (ablation A1) | Implemented, measured | `crates/evm/src/attestation.rs` | Trusted-bundler baseline using `ecrecover`. |
-| Replay protection | Implemented, tested | wallet nonces, bundler `seen_nonces` | `results/security.md` cases 21–28. |
-| Security and correctness test matrix | Implemented | `crates/core/src/security.rs`, `crates/evm/tests/wallet.rs` | 45 pipeline cases plus 13 on-chain wallet tests. |
+| Replay protection | Implemented, tested | **wallet contract nonces (on-chain)**; bundler `seen_nonces` is only an early filter | `results/security.md` cases 21–28. |
+| Security and correctness test matrix | Implemented | `crates/core/src/security.rs`, `crates/evm/tests/wallet.rs` | 45 pipeline cases (id, input, expected and actual outcome in `results/security.md`) plus 15 on-chain wallet tests. |
 | Native ML-DSA on the EVM, cost model | Modelled | `crates/evm/src/native_mldsa.rs` | Opcode model calibrated to an optimised Yul verifier (about 2.8M gas). **Not an execution.** |
 | Native ML-DSA on the EVM, executed | **Measured**: 1,248,996 gas (optimised verifier), 8,168,152 gas (main branch); 100/100 valid accepted, 100/100 tampered rejected | `crates/core/src/native_baseline.rs`, `scripts/native-baseline.sh` | Third-party ZKNox ETHDILITHIUM verifier run on the same revm chain. |
 | Experiment harness (batch sweep, repeats, ablation) | Implemented, measured | `crates/core/src/experiment.rs` | `qevm-cli experiment`. |

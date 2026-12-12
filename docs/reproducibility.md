@@ -10,6 +10,7 @@ Answers supervisor point 9. Every result file under `results/` records its own e
 | Host OS | Windows 11 Home (10.0.26300), Smart App Control enabled |
 | Execution | Docker Desktop 29.8.1 with a WSL2 backend; the Linux container sees 12 logical CPUs and about 1.9 GB of RAM |
 | Power | mains power; no other heavy workload while timing runs were in progress |
+| Background load | Run of 2026-12-12: six idle containers of an unrelated project were up (about 0.7 GB of the 1.9 GB). Gas is unaffected. Its times are slower than those of the run of 2026-11-15 (A3 end-to-end 53.2 vs. 38.7 ms at N = 1, 85.5 vs. 68.0 ms at N = 256), so treat absolute times as indicative |
 
 The earlier draft cited an Intel i7-12700K and an AWS g5.xlarge. Those machines were **not** used for any result in the revised paper.
 
@@ -99,7 +100,7 @@ SHA-256 of the compiled init code (`ZKNOX_dilithium.bin`, hex text as written by
   - *authorise* = Groth16 prove (binding circuit) or ECDSA sign;
   - *off-chain proof verify* = arkworks verification of each proof (not part of end-to-end);
   - *EVM exec* = revm execution time of the wallet transaction(s).
-- **Memory:** peak heap bytes during the timed pipeline, counted by a global allocator in `qevm-cli`. RSS and the stack are not included.
+- **Memory:** peak heap bytes during the timed pipeline, counted by a global allocator in `qevm-cli`. RSS and the stack are not included. The counter covers the whole process, so it includes the simulated chain, whose storage grows as runs add accounts (this is why the value steps up within the 30 runs of one batch size). It is therefore an upper bound on the memory of the bundler and prover.
 - **Statistics:** mean, sample standard deviation, median, p95, and a 95% CI of the mean using Student-t critical values.
 - **Parallelism:** proving and verification are single-threaded per run. Timings are wall-clock on the hardware above and are meant for *relative* comparison between configurations.
 
