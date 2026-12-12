@@ -52,6 +52,7 @@ scripts/dev.sh /target/release/qevm-cli experiment --repeats 30 --warmup 3 \
 
 python scripts/make_full_tables.py results/<date>         # every batch size and every run as Markdown
 python scripts/make_paper_tables.py results/<date>        # LaTeX tables and plot data of the paper
+python scripts/make_report_tables.py results/<date> results/2026-11-15   # extra tables of paper/lab-report
 
 # Executable native ML-DSA baselines (results/native-baseline-packed/, results/native-baseline/)
 scripts/native-baseline.sh

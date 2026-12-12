@@ -1,4 +1,6 @@
-# Q-EVM: Post-Quantum Account Abstraction on Ethereum (Research Prototype)
+# Q-EVM: A Quantum-Resistant Account Abstraction Layer for Ethereum
+
+Research prototype.
 
 Q-EVM explores a **forkless** path to post-quantum (PQ) accounts on Ethereum. Users sign ERC-4337-style user operations with **ML-DSA-44 (FIPS 204)**. A bundler verifies the signatures off-chain and authorises each batch for an on-chain wallet contract with a **Groth16 receipt** (BN254). The wallet enforces key binding, nonces and the batch digest on-chain.
 
