@@ -1,19 +1,22 @@
-//! Gas meter for verifying an ML-DSA-44 signature natively in the EVM.
+//! Opcode cost **model** of verifying an ML-DSA-44 signature in the EVM.
 //!
-//! Nobody can run FIPS 204 verification on mainnet today (that is the problem
-//! the paper addresses), so this module *meters* it: it walks the real public
-//! key and signature through ML-DSA-44 verification (FIPS 204, Alg. 8),
-//! counts the work that verification actually performs, and prices each unit
-//! with EVM opcode gas costs (Cancun schedule). The data-dependent parts
-//! (ExpandA and SampleInBall rejection sampling, the hint weight, the calldata
-//! byte mix) are executed on the actual inputs, so every signature gets its
-//! own figure.
+//! **Nothing in this module is an EVM measurement.** The executed baseline is
+//! `qevm_core::native_baseline` (scripts/native-baseline.sh), which runs two
+//! Solidity verifiers on revm: 1,248,996 and 8,168,152 gas per signature. The
+//! paper's savings are computed against those, not against this model, which
+//! gives about 2.8M gas and is kept only as configuration A0 for comparison.
 //!
-//! Cost profile: an optimized Yul verifier, as in the pure-Solidity
-//! implementation the paper cites for its ~2.8M gas figure ([3], Table II):
-//! unrolled NTT layers, lazy reduction, `tr = H(pk)` stored in the wallet at
-//! deployment. The Keccak-f round cost is calibrated to that implementation;
-//! a naive memory-bound Keccak emulation costs roughly 2.7x more per round.
+//! The model walks the real public key and signature through ML-DSA-44
+//! verification (FIPS 204, Alg. 8), counts the work that verification performs,
+//! and prices each unit with EVM opcode gas costs (Cancun schedule). The
+//! data-dependent parts (ExpandA and SampleInBall rejection sampling, the hint
+//! weight, the calldata byte mix) are computed on the actual inputs, so every
+//! signature gets its own figure.
+//!
+//! Cost profile: a hypothetical optimised Yul verifier with unrolled NTT layers,
+//! lazy reduction and `tr = H(pk)` stored at deployment. The Keccak-f round cost
+//! is **calibrated** so that the total matches the 2.8M estimate of the earlier
+//! draft; we found no published measurement behind that estimate.
 
 use crate::executor::{calldata_gas, TX_BASE_GAS};
 use serde::{Deserialize, Serialize};
@@ -61,7 +64,7 @@ impl OpMix {
 /// One Keccak-f[1600] round. The EVM's KECCAK256 opcode cannot be used:
 /// SHAKE needs the raw permutation, so it is emulated on 64-bit lanes
 /// (θ, ρ with lazily-masked SHL/SHR/OR rotations, π, χ, ι): 211 ALU/stack ops
-/// plus the round-loop step. Calibrated to the optimized verifier of [3].
+/// plus the round-loop step. Calibrated (see the module docs), not measured.
 const KECCAK_ROUND: OpMix = OpMix { verylow: 211, low: 0, mid: 0, jumpi: 1, jumpdest: 1 };
 const KECCAK_ROUNDS: u64 = 24;
 /// Absorbing one block: XOR the rate lanes into the state (load, XOR, store).

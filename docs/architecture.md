@@ -41,7 +41,7 @@ User (ML-DSA-44 key, registered in the wallet as keccak(pk))
 
 ## Security notes
 - Signature validity is trusted to the bundler today.
-- Key binding, nonces, domain separation and batch integrity are enforced on-chain.
+- Key binding, nonces and domain separation are enforced on-chain. The wallet also checks that the executed batch is the one its proof was made for; because the proving key is public, this does not show that the users signed it ([circuit-spec.md](circuit-spec.md) §3).
 - The Groth16 setup is single-party and seeded (development only).
 - Evidence: `results/security.md`.
 

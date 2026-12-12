@@ -19,8 +19,16 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CaseResult {
+    /// Stable test id (`S01`..), in execution order.
+    pub id: String,
     pub category: &'static str,
+    /// Test name.
     pub case: String,
+    /// What exactly is submitted.
+    pub input: &'static str,
+    /// The check that decides the case, by construction of the input. The
+    /// bundler reports its reason in `observed`; the wallet only reverts.
+    pub check: &'static str,
     /// Where the case is decided: `bundler` (off-chain) or `wallet` (on-chain).
     pub layer: &'static str,
     pub expected: &'static str,
@@ -157,12 +165,65 @@ fn outcome(expected: &'static str, observed: &str) -> bool {
     }
 }
 
+/// Input and deciding check of every case, in execution order. "Base op" is a
+/// correctly signed op of a fresh registered account: chain id 1, the Q-EVM
+/// wallet, nonce 0, call data `transfer`.
+const DETAILS: [(&str, &str); 45] = [
+    ("1 fresh account, 1 correctly signed op, bundled into one wallet tx", "all checks pass"),
+    ("8 fresh accounts, 1 correctly signed op each, one wallet tx", "all checks pass"),
+    ("64 fresh accounts, 1 correctly signed op each, one wallet tx", "all checks pass"),
+    ("base op; signature byte 0 XOR 0x01 (in c~, bytes 0-31)", "FIPS 204 verify"),
+    ("base op; signature byte 732 XOR 0x10 (in z, bytes 32-2335)", "FIPS 204 verify"),
+    ("base op; signature byte 2336 XOR 0x01 (first byte of the hint h, bytes 2336-2419)", "FIPS 204 verify"),
+    ("base op; last 4 signature bytes (cumulative hint counts) set to 60, 10, 70, 80", "FIPS 204 verify (hint decoding)"),
+    ("base op; last signature byte removed", "FIPS 204 verify (length)"),
+    ("base op; one zero byte appended to the signature", "FIPS 204 verify (length)"),
+    ("base op; all 2,420 signature bytes set to 0", "FIPS 204 verify"),
+    ("base account's op and public key, signed with a second account's secret key", "FIPS 204 verify"),
+    ("base account's key signs the bytes `some other message` instead of opHash", "FIPS 204 verify"),
+    ("base op with its original signature; byte 0x01 appended to call_data", "FIPS 204 verify over the recomputed opHash"),
+    ("base op with its original signature; nonce 0 changed to 1", "nonce order (runs before the signature check)"),
+    ("base op with its original signature; chain_id 1 changed to 2", "chain id (runs before the signature check)"),
+    ("base op with its original signature; wallet set to 0x7777..77", "wallet address (runs before the signature check)"),
+    ("base op with its original signature; sender replaced by a second registered account", "key binding (runs before the signature check)"),
+    ("base op with its original signature; public key replaced by a second account's key", "key binding (runs before the signature check)"),
+    ("sender 0xabab..ab, never registered; op correctly signed by a fresh key", "sender registered in the wallet"),
+    ("base account as sender; op carries and is correctly signed by an unregistered key", "key binding"),
+    ("fresh account, signed op with nonce 0 (call it R)", "all checks pass"),
+    ("R submitted a second time while still in the mempool", "bundler's (sender, nonce) record"),
+    ("wallet tx for the batch containing R", "all checks pass; nonce 0 -> 1 on-chain"),
+    ("R submitted to the same bundler after inclusion", "bundler's (sender, nonce) record"),
+    ("R submitted to a new bundler with empty storage, same chain", "on-chain nonce read by the bundler (1, not 0)"),
+    ("fresh account, signed op; wallet tx T sent straight to the wallet contract", "all checks pass; nonce 0 -> 1 on-chain"),
+    ("the same bytes T sent to the wallet contract again (no bundler involved)", "on-chain nonce"),
+    ("T with its proof replaced by a re-randomised, still valid proof of the same digest", "on-chain nonce"),
+    ("proof for batch [o1,o2,o3,o4]; records sent as [o2,o1,o3,o4]", "Groth16 verifier (recomputed digest differs)"),
+    ("same proof; records [o1,o2,o3]", "Groth16 verifier (recomputed digest differs)"),
+    ("same proof; records [o1,o2,o3,o4,o5], o5 signed and valid", "Groth16 verifier (recomputed digest differs)"),
+    ("same proof; records [o1,o2,o3,o4,o1]", "on-chain nonce (o1 already consumed in this tx)"),
+    ("same proof and 4 records; N field changed from 4 to 5", "calldata length"),
+    ("same proof and N = 4; last calldata byte removed", "calldata length"),
+    ("same proof; records [o1,o2,o3,o4], unmodified", "all checks pass"),
+    ("1 valid op record; 256 proof bytes all 0", "Groth16 verifier (pairing)"),
+    ("1 valid op record; proof byte i = 37*i mod 251", "Groth16 verifier (precompile rejects the points)"),
+    ("1 valid op record; valid proof with byte 31 (A.x) XOR 0x01", "Groth16 verifier (precompile: point off the curve)"),
+    ("1 valid op record; valid proof with byte 255 (C.y) XOR 0x01", "Groth16 verifier (precompile: point off the curve)"),
+    ("1 valid op record; correct digest proven under a setup with seed 999", "Groth16 verifier (pairing)"),
+    ("1 valid op record; correct digest proven for program id 0x1313..13", "Groth16 verifier (program id is fixed in the wallet)"),
+    ("1 valid op record; proof for the same op hashed with chain_id 2", "Groth16 verifier (wallet uses CHAINID)"),
+    ("1 valid op record; proof for the same op hashed with wallet 0x4242..42", "Groth16 verifier (wallet uses ADDRESS)"),
+    ("1 valid op record with its valid proof", "all checks pass"),
+    ("registered account, op with NO signature; digest proven directly with the public proving key", "none: no on-chain check covers the signature"),
+];
+
 struct Matrix(Vec<CaseResult>);
 
 impl Matrix {
     fn push(&mut self, category: &'static str, case: impl Into<String>, layer: &'static str, expected: &'static str, observed: String) {
         let pass = outcome(expected, &observed);
-        self.0.push(CaseResult { category, case: case.into(), layer, expected, observed, pass });
+        let i = self.0.len();
+        let (input, check) = DETAILS.get(i).copied().unwrap_or(("(undocumented)", "(undocumented)"));
+        self.0.push(CaseResult { id: format!("S{:02}", i + 1), category, case: case.into(), input, check, layer, expected, observed, pass });
     }
 }
 
@@ -382,15 +443,30 @@ pub fn security_markdown(results: &[CaseResult]) -> String {
          **{passed}/{} cases behave as expected.**\n",
         results.len()
     );
-    let _ = writeln!(md, "| # | category | case | decided by | expected | observed | ok |\n|---:|---|---|---|---|---|:-:|");
-    for (i, r) in results.iter().enumerate() {
+    let _ = writeln!(
+        md,
+        "The automated test is `security::tests::security_matrix_behaves_as_expected` (`crates/core/src/security.rs`); \
+         each row below is one named case in it. \"Base op\" is a correctly signed op of a fresh registered account: \
+         chain id 1, the Q-EVM wallet, nonce 0, call data `transfer`. ML-DSA keys are fresh in every run, so \
+         signatures and gas differ slightly between runs; outcomes do not.\n\n\
+         \"Deciding check\" follows from how the input is built. The bundler reports its reason (see *observed*); \
+         the wallet contract only reverts, so for wallet rows the reason is not part of the observation.\n"
+    );
+    let _ = writeln!(
+        md,
+        "| id | category | test name | input | decided by | deciding check | expected | observed | ok |\n\
+         |---|---|---|---|---|---|---|---|:-:|"
+    );
+    for r in results {
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {} | {} | {} | {} |",
-            i + 1,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            r.id,
             r.category,
             r.case,
+            r.input,
             r.layer,
+            r.check,
             r.expected,
             r.observed.replace('|', "/"),
             if r.pass { "✓" } else { "✗" }
@@ -404,7 +480,8 @@ pub fn security_markdown(results: &[CaseResult]) -> String {
          signatures are valid rests on the bundler's off-chain check (all `bundler` rows above). The case must flip \
          to *rejected* once ML-DSA verification is proven inside a zkVM (docs/future-work-zkvm-linux.md).\n\n\
          Further on-chain cases (G2 point outside the subgroup, public input ≥ r, failed-batch rollback) are \
-         covered by `crates/evm/tests/wallet.rs`."
+         covered by `crates/evm/tests/wallet.rs`, as are two consequences of C1: an edited op with a *new* proof is \
+         accepted, while an already executed op is rejected even with a new proof."
     );
     md
 }
@@ -418,6 +495,6 @@ mod tests {
         let results = run_security_matrix().await;
         let failed: Vec<_> = results.iter().filter(|r| !r.pass).collect();
         assert!(failed.is_empty(), "unexpected outcomes: {failed:#?}");
-        assert!(results.len() >= 40, "matrix shrank: {}", results.len());
+        assert_eq!(results.len(), DETAILS.len(), "every case needs an entry in DETAILS");
     }
 }

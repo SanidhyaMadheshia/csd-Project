@@ -69,4 +69,8 @@ RPC: `GET /api/health`, `/api/status`, `/api/mempool`, `/api/gas-analysis`, `/ap
 - [docs/reproducibility.md](docs/reproducibility.md): environment and experimental methodology
 - [paper/revised/](paper/revised/): revised paper (LaTeX); the original PDF is unchanged
 
+## Licence
+
+Apache-2.0, see [LICENSE](LICENSE). The native ML-DSA baseline verifiers are third-party code (ZKNox ETHDILITHIUM); they are downloaded by `scripts/native-baseline.sh`, not distributed here, and keep their own licence.
+
 **Not audited. Research code only.**

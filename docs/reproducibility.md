@@ -38,15 +38,19 @@ The earlier draft cited an Intel i7-12700K and an AWS g5.xlarge. Those machines 
 ```bash
 git clone <repository> && cd csd-Project
 docker build -t qevm-dev:1 .                              # or let scripts/dev.sh build it
-scripts/dev.sh cargo test --workspace                     # 31 tests, incl. 13 on-chain wallet tests and the security matrix
+scripts/dev.sh cargo test --workspace                     # 35 tests, incl. 15 on-chain wallet tests and the security matrix
 scripts/dev.sh cargo build --release -p qevm-cli
 
 # Security and correctness matrix (results/security.md)
 scripts/dev.sh /target/release/qevm-cli security-report --out results/security.md
 
-# Batch sweep + ablation + off-chain cost (results/<date>/)
+# Batch sweep + ablation + off-chain cost (results/<date>/). Run it from a clean checkout, so that
+# env.json names the exact code: git clone the repository, check out a commit, build, run.
 scripts/dev.sh /target/release/qevm-cli experiment --repeats 30 --warmup 3 \
     --out results/<date> --rustc "$(rustc -V)" --git-commit "$(git rev-parse HEAD)" --started "$(date -u +%FT%TZ)"
+
+python scripts/make_full_tables.py results/<date>         # every batch size and every run as Markdown
+python scripts/make_paper_tables.py results/<date>        # LaTeX tables and plot data of the paper
 
 # Executable native ML-DSA baselines (results/native-baseline-packed/, results/native-baseline/)
 scripts/native-baseline.sh
@@ -57,10 +61,26 @@ scripts/native-baseline.sh
 | Gas per op vs. batch size (figure) | `experiment` | `results/<date>/summary.csv` |
 | Ablation table | `experiment` | `results/<date>/summary.md` |
 | Time and memory table | `experiment` | `results/<date>/summary.md` |
+| Complete tables, all 30 runs | `make_full_tables.py` | `results/<date>/full-tables.md`, `runs.csv` |
 | Off-chain cost table | `experiment` | `results/<date>/offchain-cost.md` |
 | Security table | `security-report` | `results/security.md` |
 | Native baseline, optimised (primary) | `native-baseline.sh` | `results/native-baseline-packed/baseline.md` |
 | Native baseline, main branch | `native-baseline.sh` | `results/native-baseline/baseline.md` |
+
+### Where the executed native baseline is
+
+Two different things produce a "native ML-DSA" gas figure in this repository. Only the first is an EVM measurement.
+
+| | Executed baseline (A0′, A0″) | Cost model (A0) |
+|---|---|---|
+| Result | 1,248,996 gas (optimised), 8,168,152 gas (main branch) | about 2.8M gas |
+| Code | Solidity: [`src/ZKNOX_dilithium.sol` @ f85ca80](https://github.com/ZKNoxHQ/ETHDILITHIUM/blob/f85ca80c446c2d59fcd68b5efe565275599bb1f9/src/ZKNOX_dilithium.sol) and [@ f9f4fe1](https://github.com/ZKNoxHQ/ETHDILITHIUM/blob/f9f4fe1d84e68304b425e054c273c276fe44ba11/src/ZKNOX_dilithium.sol) (third party) | `crates/evm/src/native_mldsa.rs` |
+| How the number arises | `gas_used` reported by revm for a `verify` transaction | counted operations × opcode prices; nothing is executed |
+| Build | `scripts/native-baseline.sh` (solc 0.8.30) | – |
+| Deploy and run | `run_baseline` in `crates/core/src/native_baseline.rs`, using `deploy_init_code`, `send_raw` and `call_raw` in `crates/evm/src/executor.rs` | – |
+| Results per signature | `results/native-baseline-packed/baseline.csv`, `results/native-baseline/baseline.csv` (column `verify_gas`) | same files, column `model_gas` |
+
+SHA-256 of the compiled init code (`ZKNOX_dilithium.bin`, hex text as written by solc): `e876156f1b2d666deb06d5dcf6b5192124ee69f4032cff2e700f3ee61f4db304` (optimised), `e8a964fba616f5d1aeaafd8bb3131dcfeed33ee7dd3db01dab8db5c6baa714c9` (main branch).
 
 ## 4. Experimental method
 

@@ -662,16 +662,56 @@ impl Default for CostAssumptions {
         Self {
             prove_seconds_per_sig: vec![1.0, 5.0, 12.4, 30.0, 60.0],
             prover_usd_per_hour: 1.006,
-            prover_label: "AWS g5.xlarge on-demand (1x A10G), us-east-1 list price — check before citing".into(),
+            prover_label: "AWS g5.xlarge on-demand (1x A10G), us-east-1 list price, AWS price list of 2026-11-14".into(),
             gas_price_gwei: vec![1.0, 10.0, 50.0],
             eth_usd: 3000.0,
         }
     }
 }
 
+/// Per-signature gas of native ML-DSA verification that savings are measured against.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeReference {
+    pub gas: f64,
+    pub label: String,
+}
+
+impl NativeReference {
+    /// Mean `verify_gas` of an executed baseline (`baseline.csv`, written by
+    /// `qevm-cli native-baseline`). Rejects a baseline that misjudged any signature.
+    pub fn from_baseline_csv(csv: &str, source: &str) -> Result<Self, String> {
+        let mut lines = csv.lines();
+        let header: Vec<&str> = lines.next().ok_or("empty baseline")?.split(',').collect();
+        let col = |name: &str| header.iter().position(|h| *h == name).ok_or(format!("missing column {name}"));
+        let (gas, valid, tampered) = (col("verify_gas")?, col("valid_accepted")?, col("tampered_rejected")?);
+        let (mut sum, mut n) = (0.0, 0usize);
+        for line in lines.filter(|l| !l.is_empty()) {
+            let cells: Vec<&str> = line.split(',').collect();
+            let cell = |i: usize| cells.get(i).copied().ok_or(format!("short row: {line}"));
+            if cell(valid)? != "true" || cell(tampered)? != "true" {
+                return Err(format!("baseline misjudged a signature: {line}"));
+            }
+            sum += cell(gas)?.parse::<f64>().map_err(|e| format!("{e}: {line}"))?;
+            n += 1;
+        }
+        if n == 0 {
+            return Err("baseline has no rows".into());
+        }
+        Ok(Self { gas: sum / n as f64, label: format!("executed verifier, mean of {n} signatures, `{source}`") })
+    }
+
+    /// The A0 cost model at N = 1, for runs without an executed baseline.
+    pub fn from_model(summary: &[SummaryRow]) -> Option<Self> {
+        summary.iter().find(|s| s.config == Config::A0NativeModel.name() && s.n == 1).map(|s| Self {
+            gas: s.gas_per_op.mean,
+            label: "A0 cost model, **not** an execution".into(),
+        })
+    }
+}
+
 /// Point 7: what moving verification off-chain costs, from measured on-chain
 /// gas savings and a parametrised (projected) zkVM proving time.
-pub fn offchain_cost_markdown(summary: &[SummaryRow], a: &CostAssumptions) -> String {
+pub fn offchain_cost_markdown(summary: &[SummaryRow], a: &CostAssumptions, native: Option<&NativeReference>) -> String {
     let find = |c: Config, n: usize| summary.iter().find(|s| s.config == c.name() && s.n == n);
     let mut md = String::from("# Off-chain cost analysis (supervisor point 7)\n\n");
     let _ = writeln!(
@@ -702,13 +742,15 @@ pub fn offchain_cost_markdown(summary: &[SummaryRow], a: &CostAssumptions) -> St
          include 12.4 s, the earlier draft's projection for RISC Zero; it is **not** a measurement.\n",
         a.prover_usd_per_hour, a.prover_label, a.eth_usd
     );
-    let native = find(Config::A0NativeModel, 1).map(|s| s.gas_per_op.mean);
     let sizes: Vec<usize> = summary.iter().filter(|s| s.config == Config::A3Groth16Batch.name()).map(|s| s.n).collect();
-    if let Some(native) = native {
+    if let Some(reference) = native {
+        let native = reference.gas;
         let _ = writeln!(
             md,
-            "Gas saved per op = native model ({}) − measured A3 gas/op at N. Off-chain $ per op = t_sig × price/3600.\n",
-            fmt_int(native)
+            "Gas saved per op = native ML-DSA verification ({} gas; {}) − measured A3 gas/op at N. \
+             Off-chain $ per op = t_sig × price/3600.\n",
+            fmt_int(native),
+            reference.label
         );
         for &gwei in &a.gas_price_gwei {
             let _ = writeln!(md, "### Gas price {gwei} gwei\n");
@@ -750,8 +792,50 @@ pub fn offchain_cost_markdown(summary: &[SummaryRow], a: &CostAssumptions) -> St
         md,
         "\n## Latency\n\nWith a sound zkVM proof, end-to-end latency per batch is at least N × t_sig on one prover \
          (plus the Groth16 wrap), so batching lowers *gas* per op but not *latency*; only parallel provers lower \
-         wall-clock time. With the binding circuit used today, latency is dominated by off-chain ML-DSA \
-         verification and EVM execution (table above)."
+         wall-clock time.\n\nWith the binding circuit used today, the measured A3 end-to-end time splits as follows. \
+         \"Other\" is everything not timed separately: bundler validation and bookkeeping, hashing, the native-gas \
+         cost model evaluated for every signature, the pre-submission gas simulation of the wallet transaction, and \
+         state commit.\n\n\
+         | N | end-to-end (ms) | ML-DSA verify | Groth16 prove (binding circuit) | EVM exec | other |\n\
+         |---:|---:|---:|---:|---:|---:|"
     );
+    for s in summary.iter().filter(|s| s.config == Config::A3Groth16Batch.name()) {
+        let e2e = s.e2e_ms.mean;
+        let pct = |v: f64| 100.0 * v / e2e;
+        let (verify, prove, exec) = (s.mldsa_verify_ms.mean, s.prove_ms.mean, s.verify_evm_ms.mean);
+        let _ = writeln!(
+            md,
+            "| {} | {:.2} | {:.0}% | {:.0}% | {:.0}% | {:.0}% |",
+            s.n,
+            e2e,
+            pct(verify),
+            pct(prove),
+            pct(exec),
+            pct(e2e - verify - prove - exec)
+        );
+    }
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: &str = "index,set_key_gas,verify_gas,verify_calldata_bytes,valid_accepted,tampered_rejected,model_gas\n";
+
+    #[test]
+    fn native_reference_averages_verify_gas() {
+        let csv = format!("{HEADER}0,9,100,1,true,true,5\n1,9,300,1,true,true,5\n");
+        let r = NativeReference::from_baseline_csv(&csv, "b.csv").unwrap();
+        assert_eq!(r.gas, 200.0);
+        assert!(r.label.contains("2 signatures"));
+    }
+
+    #[test]
+    fn native_reference_rejects_unsound_or_malformed_baselines() {
+        for body in ["", "0,9,100,1,false,true,5\n", "0,9,100,1,true,false,5\n", "0,9,x,1,true,true,5\n", "0,9\n"] {
+            assert!(NativeReference::from_baseline_csv(&format!("{HEADER}{body}"), "b.csv").is_err(), "{body:?}");
+        }
+        assert!(NativeReference::from_baseline_csv("", "b.csv").is_err());
+    }
 }
