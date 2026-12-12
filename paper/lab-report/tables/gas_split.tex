@@ -1,0 +1,14 @@
+\multicolumn{2}{@{}l}{\emph{Fixed, once per batch}} \\
+\quad Transaction base cost & 21{,}000 \\
+\quad Pairing check, 4 pairs (EIP-1108) & 181{,}000 \\
+\quad 5 \texttt{ecMul} and 5 \texttt{ecAdd} & 30{,}750 \\
+\quad Calldata: proof and batch size (measured) & 4{,}224 \\
+\quad Hashing, memory, calls and control flow (remainder) & 5{,}206 \\
+\quad \textbf{Total from the fitted line} & \textbf{242{,}179} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Per operation}} \\
+\quad 2 cold storage reads (key, nonce) & 4{,}200 \\
+\quad 1 storage write (nonce) & 2{,}900 \\
+\quad Calldata: 128-byte record (measured) & 1{,}528 \\
+\quad Hashing, memory, calls and control flow (remainder) & 486 \\
+\quad \textbf{Total from the fitted line} & \textbf{9{,}114} \\
