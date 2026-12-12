@@ -11,7 +11,8 @@
 //! 6 R1CS constraints, 5 public inputs (+1 constant), 5 witness variables.
 //!
 //! * Guarantees: a proof verifies only for the exact (d, p, v = 1) it was made
-//!   for, so it cannot be moved to another digest. (This binding comes from
+//!   for, so it cannot be moved to another digest. (A *new* proof for another
+//!   digest is easy to make; see below. This binding comes from
 //!   Groth16 itself, through the IC terms of the verifying key; the squaring
 //!   constraints add nothing to it.)
 //! * Does NOT guarantee that any ML-DSA signature was checked: the witness is
@@ -91,7 +92,9 @@ impl ConstraintSynthesizer<Fr> for ReceiptCircuit {
             let sq = cs.new_witness_variable(|| sq_value.ok_or(SynthesisError::AssignmentMissing))?;
             cs.enforce_constraint(lc!() + x, lc!() + x, lc!() + sq)?;
         }
-        // is_valid must be exactly 1: the bundler only proves accepted signatures.
+        // is_valid must be exactly 1. This is the prover's claim, not a check: the
+        // signature is not an input of this circuit. The honest bundler only
+        // proves ops whose signature it has verified natively.
         let is_valid = vars[NUM_PUBLIC_INPUTS - 1];
         cs.enforce_constraint(lc!() + is_valid, lc!() + Variable::One, lc!() + Variable::One)?;
         Ok(())

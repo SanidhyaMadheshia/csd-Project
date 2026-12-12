@@ -69,7 +69,7 @@ if packed or main:
     NL = BS + BS + "\n"
     cell = lambda b, k: g(b[k]) if b else "--"
     mdl = (packed or main)["model"]
-    err = lambda b: f"{(mdl - b['mean']) / b['mean'] * 100:+.1f}{BS}%" if b else "--"
+    err = lambda b: f"{(mdl - b['mean']) / b['mean'] * 100:+.1f}{BS}%".replace("-", "$-$") if b else "--"
     t = BS + "begin{tabular}{lrr}\n" + BS + "toprule\nQuantity & optimised$^a$ & main branch$^b$ " + NL + BS + "midrule\n"
     t += f"{BS}texttt{{verify}} tx gas, mean ($n={(packed or main)['n']}$) & {cell(packed, 'mean')} & {cell(main, 'mean')} " + NL
     t += f"{BS}quad min & {cell(packed, 'min')} & {cell(main, 'min')} " + NL
@@ -81,59 +81,19 @@ if packed or main:
     write("native_baseline.tex", t)
 model_native = f(by[("A0-native-model", 1)], "gas_per_op_mean")
 
-# Ablation table at representative N
-pick = [n for n in (1, 8, 32, 256) if n in sizes]
-labels = {
-    "A0-native-model": "A0 native ML-DSA (model)",
-    "A1-attestation": "A1 off-chain + ECDSA attest.",
-    "A2-groth16-per-op": "A2 + Groth16, per op",
-    "A3-groth16-batch": "A3 + Groth16 + batching",
-}
-trust = {
-    "A0-native-model": "none",
-    "A1-attestation": "bundler key",
-    "A2-groth16-per-op": "bundler$^\\dagger$",
-    "A3-groth16-batch": "bundler$^\\dagger$",
-}
-t = "\\begin{tabular}{l" + "r" * len(pick) + "l}\n\\toprule\n"
-t += "Configuration & " + " & ".join(f"$N={n}$" for n in pick) + " & Trust \\\\\n\\midrule\n"
-if packed:
-    t += "A0$'$ native, executed (optimised) & " + " & ".join(g(packed["mean"]) for _ in pick) + " & none \\\\\n"
-if main:
-    t += "A0$''$ native, executed (main) & " + " & ".join(g(main["mean"]) for _ in pick) + " & none \\\\\n"
-for cfg in labels:
-    t += labels[cfg] + " & " + " & ".join(g(f(by[(cfg, n)], "gas_per_op_mean")) for n in pick) + f" & {trust[cfg]} \\\\\n"
-t += "\\bottomrule\n\\end{tabular}\n"
-write("ablation_gas.tex", t)
-
-# Full sweep table for A3 and A1
-t = "\\begin{tabular}{rrrrrrr}\n\\toprule\n$N$ & \\multicolumn{2}{c}{A3 gas/op} & A1 gas/op & A3 vs model & " \
-    + ("A3 vs exec. & " if native_exec else "") + "e2e/op (ms) \\\\\n"
-t = t.replace("rrrrrrr", "rrrrrr" + ("r" if native_exec else ""))
-t += " & mean & 95\\% CI & & & " + ("& " if native_exec else "") + "\\\\\n\\midrule\n"
+# One table for the batch sweep, the ablation and the times (all batch sizes)
+A1, A2, A3 = "A1-attestation", "A2-groth16-per-op", "A3-groth16-batch"
+t = ""
 for n in sizes:
-    a3 = by[("A3-groth16-batch", n)]
-    a1 = by[("A1-attestation", n)]
-    red = (1 - f(a3, "gas_per_op_mean") / model_native) * 100
-    line = f"{n} & {g(f(a3, 'gas_per_op_mean'))} & $\\pm${g(f(a3, 'gas_per_op_ci95'))} & {g(f(a1, 'gas_per_op_mean'))} & {red:.1f}\\% & "
-    if native_exec:
-        line += f"{(1 - f(a3, 'gas_per_op_mean') / native_exec) * 100:.1f}\\% & "
-    line += f"{f(a3, 'e2e_per_op_ms_mean'):.2f} \\\\\n"
-    t += line
-t += "\\bottomrule\n\\end{tabular}\n"
-write("sweep_gas.tex", t)
-
-# Time and memory table
-t = "\\begin{tabular}{lrrrrrr}\n\\toprule\nConfig & $N$ & ML-DSA verify & Authorise & EVM exec & End-to-end & Peak heap \\\\\n" \
-    " & & (ms, all $N$) & (ms) & (ms) & (ms, mean $\\pm$ sd) & (MiB) \\\\\n\\midrule\n"
-for cfg in ("A1-attestation", "A2-groth16-per-op", "A3-groth16-batch"):
-    for n in pick:
-        r = by[(cfg, n)]
-        t += f"{cfg.split('-')[0]} & {n} & {f(r, 'mldsa_verify_ms_mean'):.2f} & {f(r, 'prove_ms_mean'):.2f} & {f(r, 'verify_evm_ms_mean'):.2f} & " \
-             f"{f(r, 'e2e_ms_mean'):.1f} $\\pm$ {f(r, 'e2e_ms_std'):.1f} & {f(r, 'peak_heap_mib_max'):.1f} \\\\\n"
-    t += "\\midrule\n" if cfg != "A3-groth16-batch" else ""
-t += "\\bottomrule\n\\end{tabular}\n"
-write("time_memory.tex", t)
+    v = lambda cfg, k: f(by[(cfg, n)], k)
+    q = v(A3, "gas_per_op_mean")
+    sav = [f"{(1 - q / b['mean']) * 100:.1f}" if b else "--" for b in (packed, main)]
+    cells = [str(n), g(v(A1, "gas_per_op_mean")), g(v(A2, "gas_per_op_mean")), g(q), g(v(A3, "gas_total_mean"))] + sav
+    cells += [f"{v(A3, k):.1f}" for k in ("prove_ms_mean", "verify_offchain_ms_mean", "verify_evm_ms_mean")]
+    cells += [f"{v(A1, 'e2e_ms_mean'):.1f}", g(v(A2, "e2e_ms_mean")),
+              f"{v(A3, 'e2e_ms_mean'):.1f} $\\pm$ {v(A3, 'e2e_ms_std'):.1f}", f"{v(A3, 'peak_heap_mib_max'):.1f}"]
+    t += " & ".join(cells) + " \\\\\n"
+write("all_sizes.tex", t)
 
 # Security table (grouped)
 if os.path.exists(sec):
@@ -141,11 +101,11 @@ if os.path.exists(sec):
     groups = {}
     for c in cases:
         groups.setdefault(c["category"], []).append(c)
-    t = "\\begin{tabular}{p{2.3cm}rp{3.6cm}l}\n\\toprule\nCategory & Cases & Decided by & As expected \\\\\n\\midrule\n"
+    t = "\\begin{tabular}{>{\\raggedright\\arraybackslash}p{2.3cm}r>{\\raggedright\\arraybackslash}p{1.9cm}>{\\raggedright\\arraybackslash}p{1.8cm}}\n\\toprule\nCategory & Cases & Decided by & As expected \\\\\n\\midrule\n"
     for cat, cs in groups.items():
-        layers = sorted({c["layer"] for c in cs})
+        layers = sorted({c["layer"].split(" (")[0].replace("+", ", ") for c in cs})
         ok = sum(c["pass"] for c in cs)
-        exp = "accepted (gap C1)" if cat.startswith("soundness") else f"{ok}/{len(cs)}"
+        exp = "accepted (known gap)" if cat.startswith("soundness") else f"{ok}/{len(cs)}"
         t += f"{cat} & {len(cs)} & {', '.join(layers)} & {exp} \\\\\n"
     t += f"\\midrule\nTotal & {len(cases)} & & {sum(c['pass'] for c in cases)}/{len(cases)} \\\\\n\\bottomrule\n\\end{{tabular}}\n"
     write("security.tex", t)
@@ -166,6 +126,14 @@ macros = {
     "RedModelMax": f"{(1 - a3(sizes[-1]) / model_native) * 100:.1f}",
     "ProveMsOne": f"{a3(1, 'prove_ms_mean'):.1f}",
     "ProveMsMax": f"{a3(sizes[-1], 'prove_ms_mean'):.1f}",
+    "ProveMsLow": f"{min(a3(n, 'prove_ms_mean') for n in sizes):.0f}",
+    "ProveMsHigh": f"{max(a3(n, 'prove_ms_mean') for n in sizes):.0f}",
+    "ProofVerifyMsOne": f"{a3(1, 'verify_offchain_ms_mean'):.1f}",
+    "ProofVerifyMsMax": f"{a3(sizes[-1], 'verify_offchain_ms_mean'):.1f}",
+    "EvmExecMsOne": f"{a3(1, 'verify_evm_ms_mean'):.1f}",
+    "EvmExecMsMax": f"{a3(sizes[-1], 'verify_evm_ms_mean'):.1f}",
+    "TotalGasOne": g(a3(1, "gas_total_mean")),
+    "TotalGasMax": g(a3(sizes[-1], "gas_total_mean")),
     "MldsaVerifyMsPerOp": f"{a3(sizes[-1], 'mldsa_verify_ms_mean') / sizes[-1]:.3f}",
     "EtoEMsOne": f"{a3(1, 'e2e_ms_mean'):.1f}",
     "EtoEMsMax": f"{a3(sizes[-1], 'e2e_ms_mean'):.1f}",

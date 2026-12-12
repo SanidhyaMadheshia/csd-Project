@@ -159,6 +159,9 @@ enum Commands {
         /// Output directory
         #[arg(long, default_value = "results/latest")]
         out: PathBuf,
+        /// Executed native baseline that the off-chain cost analysis compares against
+        #[arg(long, default_value = "results/native-baseline-packed/baseline.csv")]
+        native_baseline: PathBuf,
         /// Recorded in env.json (pass `rustc -V`)
         #[arg(long, default_value = "unknown")]
         rustc: String,
@@ -249,8 +252,8 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("{failed} security cases did not behave as expected");
             }
         }
-        Commands::Experiment { sizes, repeats, warmup, configs, out, rustc, git_commit, started } => {
-            cmd_experiment(sizes, repeats, warmup, configs, out, rustc, git_commit, started).await?
+        Commands::Experiment { sizes, repeats, warmup, configs, out, native_baseline, rustc, git_commit, started } => {
+            cmd_experiment(sizes, repeats, warmup, configs, out, native_baseline, rustc, git_commit, started).await?
         }
     }
 
@@ -408,6 +411,7 @@ async fn cmd_experiment(
     warmup: usize,
     configs: Vec<String>,
     out: PathBuf,
+    native_baseline: PathBuf,
     rustc: String,
     git_commit: String,
     started: String,
@@ -428,6 +432,15 @@ async fn cmd_experiment(
         warmup,
         mem: Some(MemHooks { reset: mem_reset, peak: mem_peak }),
         ..Default::default()
+    };
+    // Read the baseline before the long run, so a bad file fails immediately.
+    let executed = if native_baseline.exists() {
+        let csv = std::fs::read_to_string(&native_baseline)?;
+        let source = native_baseline.display().to_string();
+        Some(NativeReference::from_baseline_csv(&csv, &source).map_err(|e| anyhow::anyhow!("{source}: {e}"))?)
+    } else {
+        eprintln!("{} not found: off-chain cost analysis falls back to the cost model", native_baseline.display());
+        None
     };
     let env = Environment::detect(rustc, git_commit, started);
     std::fs::create_dir_all(&out)?;
@@ -450,7 +463,8 @@ async fn cmd_experiment(
     std::fs::write(out.join("summary.md"), summary_markdown(&summary, &cfg, &env))?;
     std::fs::write(out.join("env.json"), serde_json::to_string_pretty(&env)?)?;
     let assumptions = CostAssumptions::default();
-    std::fs::write(out.join("offchain-cost.md"), offchain_cost_markdown(&summary, &assumptions))?;
+    let native = executed.or_else(|| NativeReference::from_model(&summary));
+    std::fs::write(out.join("offchain-cost.md"), offchain_cost_markdown(&summary, &assumptions, native.as_ref()))?;
     std::fs::write(out.join("cost-assumptions.json"), serde_json::to_string_pretty(&assumptions)?)?;
     println!("wrote {} runs to {}", rows.len(), out.display());
     Ok(())

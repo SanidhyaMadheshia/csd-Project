@@ -1,0 +1,60 @@
+\multicolumn{5}{@{}l}{\emph{Valid (3)}} \\
+S01 & 1 valid op, one batch & all checks pass & accepted & accepted \\
+S02 & 8 valid ops, one batch & all checks pass & accepted & accepted \\
+S03 & 64 valid ops, one batch & all checks pass & accepted & accepted \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Invalid signature (9)}} \\
+S04 & Bit flip in $\tilde c$ (challenge hash) & bundler: signature & rejected & rejected \\
+S05 & Bit flip in z (response) & bundler: signature & rejected & rejected \\
+S06 & Bit flip in h (hint positions) & bundler: signature & rejected & rejected \\
+S07 & Malformed hint counts (non-monotonic) & bundler: signature & rejected & rejected \\
+S08 & Truncated signature (2419 bytes) & bundler: signature & rejected & rejected \\
+S09 & Extended signature (2421 bytes) & bundler: signature & rejected & rejected \\
+S10 & All-zero signature & bundler: signature & rejected & rejected \\
+S11 & Signed with a different key & bundler: signature & rejected & rejected \\
+S12 & Signature over another message & bundler: signature & rejected & rejected \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Modified op hash (6)}} \\
+S13 & Call data changed & bundler: signature & rejected & rejected \\
+S14 & Nonce changed & bundler: nonce & rejected & rejected \\
+S15 & Chain id changed & bundler: chain id & rejected & rejected \\
+S16 & Wallet address changed & bundler: wallet address & rejected & rejected \\
+S17 & Sender changed & bundler: key binding & rejected & rejected \\
+S18 & Public key swapped & bundler: key binding & rejected & rejected \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Key binding (2)}} \\
+S19 & Unregistered sender (valid signature) & bundler: registration & rejected & rejected \\
+S20 & Registered sender, op signed by an unregistered key & bundler: key binding & rejected & rejected \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Replay (8)}} \\
+S21 & First submission (control) & all checks pass & accepted & accepted \\
+S22 & Same op again, before bundling & bundler: seen before & rejected & rejected \\
+S23 & Bundle the original (control) & all checks pass & accepted & accepted \\
+S24 & Same op again, after inclusion & bundler: seen before & rejected & rejected \\
+S25 & Same op to a fresh bundler (mempool state lost) & bundler: on-chain nonce & rejected & rejected \\
+S26 & Wallet tx (control) & all checks pass & accepted & accepted \\
+S27 & Identical wallet tx resent & wallet: nonce & rejected & rejected \\
+S28 & Re-randomised proof (different bytes, same statement) & wallet: nonce & rejected & rejected \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Altered batch (7)}} \\
+S29 & Two ops reordered & verifier: digest & rejected & rejected \\
+S30 & One op dropped & verifier: digest & rejected & rejected \\
+S31 & One op added & verifier: digest & rejected & rejected \\
+S32 & One op duplicated & wallet: nonce & rejected & rejected \\
+S33 & N header changed & wallet: length & rejected & rejected \\
+S34 & Truncated calldata & wallet: length & rejected & rejected \\
+S35 & Untouched batch (control) & all checks pass & accepted & accepted \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Invalid proof (9)}} \\
+S36 & All-zero proof & verifier: pairing & rejected & rejected \\
+S37 & Random bytes & verifier: curve points & rejected & rejected \\
+S38 & A point not on the curve & verifier: curve points & rejected & rejected \\
+S39 & C point tampered & verifier: curve points & rejected & rejected \\
+S40 & Proof from another trusted setup & verifier: pairing & rejected & rejected \\
+S41 & Proof for another program id & verifier: program id & rejected & rejected \\
+S42 & Proof for the same op on another chain id & verifier: chain id & rejected & rejected \\
+S43 & Proof for the same op on another wallet & verifier: wallet address & rejected & rejected \\
+S44 & Valid proof (control) & all checks pass & accepted & accepted \\
+\addlinespace[2pt]
+\multicolumn{5}{@{}l}{\emph{Soundness (negative control) (1)}} \\
+S45 & Unsigned op, proof made directly with the public proving key & no check covers it & accepted & accepted \\

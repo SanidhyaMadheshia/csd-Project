@@ -14,7 +14,7 @@ paper/revised/*.out
 # Course documents and local-only notes (kept on disk, not published)
 /*.pptx
 /*.pdf
-/Group52_QEVM_Project_Update_*.md
+/Group52_QEVM_Project_Update_*
 /supervisor-feedback-plan.md
 
 # Regenerable experiment artefacts (scripts/native-baseline.sh, qevm-cli experiment)

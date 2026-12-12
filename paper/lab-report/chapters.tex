@@ -1,0 +1,749 @@
+% ======================================================================
+\chapter{Introduction}
+
+\section{Background}
+An Ethereum account is controlled by an ECDSA key on the curve secp256k1. Its security depends on the elliptic-curve discrete logarithm problem. Shor's algorithm solves this problem in polynomial time on a sufficiently large quantum computer~\cite{shor1994}. Such a machine could recover a private key from a public key and take over the account.
+
+NIST has standardised quantum-safe signatures. One of them is ML-DSA, earlier known as CRYSTALS-Dilithium, published as FIPS~204~\cite{fips204}. It is based on lattice problems, for which no efficient quantum attack is known.
+
+Ethereum cannot simply switch to ML-DSA. The EVM has no instruction for the hash function and the polynomial arithmetic that ML-DSA needs. Open-source Solidity verifiers therefore report between about 1.2 million and 8.1 million gas for one signature~\cite{fireblocks2026evmmldsa,zknox2026ethdilithium}. A simple ECDSA check with the \texttt{ecrecover} precompile costs 3,000 gas.
+
+\section{Motivation}
+There are two direct ways to bring ML-DSA to Ethereum, and both have a problem:
+\begin{itemize}
+\item \textbf{Verify in a smart contract.} This works today, but every operation pays more than a million gas.
+\item \textbf{Add a precompile.} This is cheap to use~\cite{eip8051,eip8355}, but it needs a hard fork, which every client team has to agree on and deploy.
+\end{itemize}
+Account abstraction~\cite{eip4337} opens a third way. A smart contract wallet defines its own rule for accepting an operation, so the heavy check can run outside the chain and the contract only checks a short receipt. Figure~\ref{fig:system} shows our system. This report studies how far that idea goes, what it saves, and what it costs in trust and delay.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=7mm and 9mm]
+\node[box,text width=2.7cm] (u) {User\\\mbox{ML-DSA-44 key}};
+\node[box,text width=3.2cm,right=17mm of u] (b) {Bundler\\checks operation,\\verifies ML-DSA};
+\node[box,text width=3cm,right=15mm of b] (p) {Prover\\one Groth16\\receipt per batch};
+\node[box,text width=3.2cm,below=19mm of b] (w) {Wallet contract\\key, nonce,\\hashes, digest};
+\node[box,text width=3cm,right=15mm of w] (v) {Verifier\\contract\\pairing check};
+\draw[arr] (u) -- node[lab,above]{signed\\operation} (b);
+\draw[arr] ([yshift=2mm]b.east) -- node[lab,above]{digest} ([yshift=2mm]p.west);
+\draw[arr] ([yshift=-2mm]p.west) -- node[lab,below]{receipt} ([yshift=-2mm]b.east);
+\draw[arr] (b) -- node[lab,right,pos=0.7,fill=white,inner sep=1.5pt,xshift=2pt]{receipt and records} (w);
+\draw[arr] (w) -- (v);
+\node[lab,anchor=west] at ($(b.south west)+(-47mm,-5mm)$) {off-chain};
+\node[lab,anchor=west] at ($(b.south west)+(-47mm,-12mm)$) {on-chain (EVM)};
+\draw[dashed,black!60] ($(b.south west)+(-47mm,-8.5mm)$) -- ($(p.south east)+(2mm,-8.5mm)$);
+\end{tikzpicture}
+\caption[System view of Q-EVM.]{System view. The ML-DSA signature is checked off-chain by the bundler. The wallet contract checks everything that concerns account state.}\label{fig:system}
+\end{figure}
+
+\section{Problem Statement}
+\emph{How much of the on-chain cost of ML-DSA accounts can be removed without a hard fork, what does this cost off-chain and in delay, and which security guarantees remain?}
+
+\section{Objectives}
+\begin{enumerate}
+\item Design accounts that sign with ML-DSA-44 without a protocol change.
+\item Implement the bundler, the wallet and the verifier on a real EVM.
+\item Enforce key binding and replay protection on-chain, and state exactly what the proof guarantees.
+\item Measure gas, time and memory over many batch sizes, and compare with an \emph{executed} native verifier.
+\item Test the system against invalid, modified and replayed inputs.
+\end{enumerate}
+
+\section{Contributions}
+\begin{enumerate}
+\item \textbf{A working prototype without a fork:} a Rust bundler and an EVM wallet that checks keys, nonces, operation hashes and the batch digest by itself.
+\item \textbf{A precise description of the proof} that separates what is enforced on-chain from what is trusted.
+\item \textbf{A controlled evaluation:} nine batch sizes with \Repeats\ runs each, an ablation of every mechanism, and two native Solidity verifiers executed on the same chain.
+\item \textbf{A security evaluation} with \SecCases\ cases, including the known gap.
+\end{enumerate}
+
+\section{Report Organisation}
+Chapters~2 and~3 give the background and the literature, and Chapters~4 to~6 the system model, the design and the implementation. Chapter~7 presents the results and Chapter~8 concludes. The appendices list parameters, commands and security cases.
+
+% ======================================================================
+\chapter{Background}
+
+\section{Ethereum Transactions and Gas}
+Every step of a smart contract costs gas, and the sender pays for it. Four costs matter in this report. They follow the Cancun rules, which we use throughout:
+\begin{itemize}
+\item a fixed 21,000 gas for each transaction;
+\item input data (\emph{calldata}): 16 gas for a non-zero byte and 4 for a zero byte;
+\item storage: 2,100 gas for the first read of a slot, and 2,900 gas to change a non-zero slot that has already been read;
+\item precompiles on the curve BN254: 150 gas for \texttt{ecAdd}, 6,000 for \texttt{ecMul}, and $45{,}000+34{,}000k$ for a pairing check with $k$ pairs~\cite{eip1108}.
+\end{itemize}
+The fixed cost of a transaction can be shared if many operations are placed in one transaction. This is the basis of batching.
+
+\section{Account Abstraction and ERC-4337}
+A normal Ethereum account accepts only ECDSA signatures. With account abstraction, the account is a smart contract with its own validation rule. ERC-4337~\cite{eip4337} brings this to Ethereum without a protocol change. A user signs a \emph{user operation} and sends it to a \emph{bundler}. The bundler collects several operations and submits them in one transaction to an on-chain \emph{EntryPoint} contract. Q-EVM follows this flow. In our prototype the wallet contract also plays the role of the EntryPoint.
+
+\section{ML-DSA}
+ML-DSA works with polynomials modulo $q=8{,}380{,}417$ and $X^{256}+1$. We use the smallest parameter set, ML-DSA-44. Table~\ref{tab:sizes} compares its sizes with ECDSA.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Sizes of ECDSA and ML-DSA-44 objects in bytes.}\label{tab:sizes}
+\begin{tabular}{lrr}
+\toprule
+Object & ECDSA (secp256k1) & ML-DSA-44 \\
+\midrule
+Public key & 64 & 1,312 \\
+Signature & 65 & 2,420 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A signature has three parts: the challenge hash $\tilde c$ (32 bytes), the response vector $\mathbf z$ (2,304 bytes) and the hint $\mathbf h$ (84 bytes). To verify it, one expands a matrix $\mathbf A$ from the public key, computes $\mathbf A\mathbf z - c\,\mathbf t_1 2^d$ with number theoretic transforms, applies the hint, and hashes the result again. The signature is valid if the new hash equals $\tilde c$, $\mathbf z$ is short enough and the hint is well formed. The hashing uses SHAKE, which the EVM does not offer as an instruction or precompile. SHAKE and the transforms explain the high gas cost of native verification.
+
+\section{Groth16 Proofs}
+Groth16~\cite{groth2016size} is a proof system for statements written as arithmetic circuits. A prover shows that some secret \emph{witness} $w$ satisfies a fixed relation together with a \emph{public input} $x$. Three properties are important here:
+\begin{itemize}
+\item The proof has only three curve points (256 bytes in our encoding), whatever the size of the circuit.
+\item Verification cost depends on the number of public inputs, not on the size of the circuit.
+\item The proof says only what the \emph{circuit} checks. Anything outside the circuit is not proven.
+\end{itemize}
+Groth16 needs a trusted setup for each circuit. The setup gives a proving key and a verifying key, and both are public. A proof can also be \emph{re-randomised}: anyone can turn a valid proof into different bytes that are still valid for the same statement.
+
+\section{Zero-Knowledge Virtual Machines}
+A zkVM proves that an ordinary program ran correctly, so no special circuit has to be written. RISC~Zero~\cite{bruestle2023risczero} and SP1~\cite{succinct2026sp1prooftypes} prove RISC-V programs and can wrap the final proof in Groth16 for cheap on-chain verification. An ML-DSA verifier inside a zkVM would make the receipt of Q-EVM sound. It needs much more computing power than we had, so it is future work here (Section~\ref{sec:future}).
+
+% ======================================================================
+\chapter{Literature Review}
+Figure~\ref{fig:clusters} groups the related work into four clusters.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\node[box,text width=7.2cm] (r) at (0,0) {Post-quantum signatures on blockchains};
+\foreach \i/\x/\t/\s in {1/-5.7/A. In the EVM/{Solidity verifiers:\\ML-DSA, Falcon},2/-1.9/B. Precompiles/{EIP-8051, 8052,\\8355, 7885},3/1.9/C. Short proofs/{RISC Zero, SP1,\\Jolt, zkLogin},4/5.7/D. Others/{Algorand, QRL,\\aggregation}}
+ {\node[box,text width=3.2cm,minimum height=1.5cm,inner sep=3pt] (c\i) at (\x,-1.9) {\t\\\s}; \draw[arr] (r.south) -- ++(0,-0.35) -| (c\i.north);}
+\node[box,text width=12.2cm] (q) at (0,-4.1) {This work (Q-EVM): no fork, as in A;\\one short receipt for a whole batch, as in C};
+\draw[arr] (c1.south) -- ++(0,-0.4) -| ([xshift=-12mm]q.north);
+\draw[arr] (c3.south) -- ++(0,-0.4) -| ([xshift=12mm]q.north);
+\end{tikzpicture}
+\caption{Clusters of related work and the position of this project.}\label{fig:clusters}
+\end{figure}
+
+\section{Cluster A: Verification Inside the EVM}
+ZKNox's ETHDILITHIUM~\cite{zknox2026ethdilithium} is an open-source Solidity verifier. It reports 8.1M gas for its NIST-compatible ML-DSA version and 4.9M gas for a variant with a hash that suits the EVM. An experimental packed version, and the Fireblocks verifier~\cite{fireblocks2026evmmldsa}, report about 1.2M gas. ETHFALCON~\cite{zknox2026ethfalcon} reports 1.5M to 3.9M gas for variants of Falcon. None of these has been audited. Schemitt \emph{et al.}~\cite{schemitt2025assessing} measure the signing and verification times of post-quantum schemes and simulate their effect on blockchains, but they report no EVM gas.
+
+\section{Cluster B: New Precompiles}
+A precompile is the cheapest solution for each signature, but all clients must add it in a hard fork. EIP-8051~\cite{eip8051} proposes 4,500 gas for ML-DSA-44, EIP-8355~\cite{eip8355} a base of 6,500 gas, and EIP-8052~\cite{eip8052} 3,000 gas for Falcon-512. EIP-7885~\cite{eip7885} proposes a precompile only for the number theoretic transform. All of these were drafts when we checked them. The precompiles for the classical curve secp256r1 (RIP-7212 and EIP-7951~\cite{rip7212,eip7951}) show that this route is possible.
+
+\section{Cluster C: Succinct Proofs for Authorisation}
+RISC~Zero and SP1 produce proofs that can be checked on Ethereum. SP1 documents about 270,000 gas for one Groth16 proof~\cite{succinct2026sp1prooftypes}. RISC~Zero's Groth16 layer needs a trusted setup and is not quantum-safe~\cite{risczero2026security}. Jolt~\cite{arun2024jolt} is a zkVM based on lookups. zkLogin~\cite{baldimtsi2024zklogin} authorises transactions with Groth16 proofs about web logins. A benchmark that is not peer-reviewed reports 5.35\,s for one ML-DSA-44 verification in RISC~Zero on an RTX~4090, without the Groth16 step~\cite{kaspakii2026pqzkbench}.
+
+\section{Cluster D: Other Post-Quantum Designs}
+Algorand uses Falcon keys for its state proofs~\cite{algorand2026stateproofs,micali2021compact}, and QRL uses the hash-based scheme XMSS~\cite{qrl2026docs}. For Ethereum's consensus layer, hash-based multi-signatures are being designed~\cite{drake2025hashbased,drake2025leansig,leanmultisig2026}. Falcon signatures can be aggregated with LaBRADOR~\cite{aardal2024labrador,sanso2026falconagg}. zkDilithium~\cite{policharla2023pqprivacypass} changes Dilithium so that it is easier to prove in a STARK. On layer~2, zkSync Era~\cite{zksync2026aa} and Starknet~\cite{starknet2026accounts} offer account abstraction natively. Table~\ref{tab:related} compares the approaches.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\caption[Comparison with related approaches.]{Comparison with related approaches. Figures of other works are as reported by their authors; Q-EVM figures and those marked ``here'' are measured in this work.}\label{tab:related}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{4.15cm}>{\raggedright\arraybackslash}p{2.0cm}>{\raggedright\arraybackslash}p{3.9cm}p{0.8cm}>{\raggedright\arraybackslash}p{2.9cm}@{}}
+\toprule
+Approach & Scheme & Gas per signature & Fork? & Trusted party \\
+\midrule
+ETHDILITHIUM~\cite{zknox2026ethdilithium}, main & ML-DSA-44 & 8.1M; here: \NativeExecMain & No & contract code \\
+ETHDILITHIUM, packed & ML-DSA-44 & 1.2M; here: \NativeExec & No & contract code \\
+Fireblocks~\cite{fireblocks2026evmmldsa} & ML-DSA-44 & 1,226,311 & No & contract code \\
+ETHFALCON~\cite{zknox2026ethfalcon} & Falcon & 1.5M--3.9M & No & contract code \\
+EIP-8051, 8355~\cite{eip8051,eip8355} & ML-DSA-44 & 4,500; 6,500 (proposed) & Yes & Ethereum clients \\
+EIP-8052~\cite{eip8052} & Falcon-512 & 3,000 (proposed) & Yes & Ethereum clients \\
+SP1 with Groth16~\cite{succinct2026sp1prooftypes} & any program & about 270,000 per proof & No & zkVM and setup \\
+\midrule
+\textbf{Q-EVM}, $N=1$ & ML-DSA-44 & \SingleOpGas & No & bundler and setup \\
+\textbf{Q-EVM}, $N=\BatchMaxN$ & ML-DSA-44 & \BatchMaxGas & No & bundler and setup \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Research Gaps}
+This project addresses four gaps:
+\begin{enumerate}
+\item No work we found measures how batching changes the gas of ML-DSA accounts.
+\item A measured system needs an executed baseline, not an estimate.
+\item No work we found separates the effects of off-chain checks, proofs and batching.
+\item It is often unclear what a receipt proves and who is still trusted.
+\end{enumerate}
+
+% ======================================================================
+\chapter{System Model}
+
+\section{Participants}
+\begin{itemize}
+\item \textbf{User.} Holds an ML-DSA-44 key pair and signs operations.
+\item \textbf{Bundler.} Checks operations, verifies the signatures, requests a receipt and submits the batch.
+\item \textbf{Prover.} Creates the Groth16 receipt. In the prototype it runs in the same process as the bundler.
+\item \textbf{Wallet contract.} Stores for each account the hash of its public key and its next nonce. It accepts or rejects the whole batch.
+\item \textbf{Verifier contract.} Checks a Groth16 proof against five public inputs.
+\end{itemize}
+
+\section{Attacker Model}
+The attacker can read and resend every message, change operations and batches, send transactions directly to the wallet, and create Groth16 proofs with the public proving key. We ask which of these attacks the wallet stops by itself and which ones depend on an honest bundler.
+
+\section{Trust Model}\label{sec:trust}
+Table~\ref{tab:trust} shows which properties hold without trust and which depend on the bundler.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Security properties, who enforces them, and who must be trusted.}\label{tab:trust}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{5.6cm}>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{3cm}@{}}
+\toprule
+Property & Enforced by & Trusted party \\
+\midrule
+The operation names the key registered for its sender & wallet, on-chain & none \\
+No operation runs twice; nonces are in order & wallet, on-chain & none \\
+The executed batch is the one the proof was made for & wallet (recomputes the digest) and verifier & Groth16 setup \\
+The ML-DSA signature is valid & bundler, off-chain & \textbf{bundler} \\
+The batch that was proven is the one the users signed & bundler, off-chain & \textbf{bundler} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The last two rows are the gap that a zkVM proof would close. Until then, a dishonest party who has the proving key can get an unsigned operation accepted. We test and show this openly in Section~\ref{sec:security}.
+
+\section{Configurations Compared}\label{sec:configs}
+Table~\ref{tab:configs} lists the configurations. A1, A2 and A3 use the same bundler and the same wallet logic and differ only in how a batch is authorised.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Configurations of the ablation study.}\label{tab:configs}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{7.6cm}ll@{}}
+\toprule
+Name & Description & Gas figure & Trust \\
+\midrule
+A0 & Native ML-DSA in the EVM, opcode cost model & estimated & none \\
+A0$'$ & Native, ZKNox optimised (packed) verifier & executed & none \\
+A0$''$ & Native, ZKNox main-branch verifier & executed & none \\
+A1 & Off-chain verification, batch signed by the bundler with ECDSA & measured & bundler \\
+A2 & Off-chain verification, one Groth16 receipt per operation & measured & bundler, setup \\
+\textbf{A3} & \textbf{Off-chain verification, one Groth16 receipt per batch (Q-EVM)} & measured & bundler, setup \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Metrics and Statistics}
+For each configuration and each $N\in\{1,2,4,8,16,32,64,128,256\}$ we record:
+\begin{itemize}
+\item \textbf{total gas} of the batch and \textbf{gas per operation}, as reported by the EVM, including the base cost and calldata;
+\item \textbf{proof generation time} and \textbf{proof verification time}, the latter both off-chain and as part of the on-chain execution;
+\item \textbf{end-to-end time}, from the first submission to the bundler until the batch is committed on the chain;
+\item \textbf{peak heap memory} of the whole process.
+\end{itemize}
+Three warm-up runs are discarded and \Repeats\ runs are kept. Every run uses new keys and new accounts. We report the mean, the standard deviation and a 95\,\% confidence interval based on the Student $t$ distribution.
+
+In this report, \emph{measured} numbers come from running our code or the named third-party contract. \emph{Estimated} numbers come from a cost model. \emph{Projected} numbers assume a value, such as the proving time of a future zkVM.
+
+% ======================================================================
+\chapter{Q-EVM Design}
+
+\section{Design Choices}
+\begin{itemize}
+\item \textbf{ML-DSA and not Falcon.} Falcon-512 signatures are smaller (666 bytes against 2,420), but Falcon signing needs floating-point Gaussian sampling. ML-DSA uses only integer arithmetic. It is simpler for wallets and simpler to prove later.
+\item \textbf{No hard fork.} Q-EVM uses only contracts and off-chain software.
+\item \textbf{State is checked on-chain.} Key binding and nonces are enforced by contract storage, not by the proof. They stay correct if the proof system changes.
+\item \textbf{One receipt for each batch.} The fixed cost of proof verification is shared by all operations in the batch.
+\end{itemize}
+
+\section{Operation Hash and Batch Digest}
+For an operation of account \textit{sender} with call data $m$, the user signs
+\begin{equation}\label{eq:ophash}
+\begin{aligned}
+h=\mathrm{keccak}(&\mathrm{TAG}\,\|\,\mathit{chainid}\,\|\,\mathit{wallet}\,\|\,\mathit{sender}\,\|\,\mathit{nonce}\\
+&\|\,\mathrm{keccak}(m)\,\|\,\mathrm{keccak}(pk)),
+\end{aligned}
+\end{equation}
+where every field is one 32-byte word and $\mathrm{TAG}$ is the hash of the text \texttt{QEVM\_USEROP\_V1}. A batch of $N$ operations has the digest
+\begin{equation}\label{eq:digest}
+d=\mathrm{keccak}(h_1\,\|\,h_2\,\|\cdots\|\,h_N).
+\end{equation}
+Figure~\ref{fig:hash} shows how one changed field changes everything that follows from it.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\node[box,text width=13.4cm] (f) at (0,0) {TAG $|$ chain id $|$ wallet $|$ sender $|$ nonce $|$ keccak(call data) $|$ keccak(public key)};
+\node[box,text width=2cm] (h1) at (-4.2,-1.8) {$h_1$};
+\node[box,text width=2cm] (h2) at (-1.4,-1.8) {$h_2$};
+\node (hd) at (1.0,-1.8) {$\cdots$};
+\node[box,text width=2cm] (hn) at (3.4,-1.8) {$h_N$};
+\node[box,text width=3.6cm] (d) at (-0.4,-3.7) {batch digest $d$};
+\node[box,text width=6.6cm] (x) at (-0.4,-5.5) {public inputs $(d_{hi},d_{lo},p_{hi},p_{lo},v)$};
+\draw[arr] (f.south -| h1) -- node[lab,right]{keccak} (h1);
+\draw[arr] (h1.south) -- (d.north west); \draw[arr] (h2.south) -- (d.north); \draw[arr] (hn.south) -- (d.north east);
+\draw[arr] (d) -- node[lab,right]{two 128-bit halves} (x);
+\node[lab,anchor=west] at (2.6,-3.7) {recomputed by\\the wallet on-chain};
+\end{tikzpicture}
+\caption{From the fields of an operation to the public inputs of the proof.}\label{fig:hash}
+\end{figure}
+
+\section{Bundler}
+Algorithm~\ref{alg:bundler} gives the bundler's steps. It verifies \emph{each} signature separately, before batching. An operation with a bad signature never enters a batch. Key hash and nonce are read from the chain, so the checks also work after the bundler has lost its local data.
+
+\begin{algorithm}[htbp]
+\caption{Bundler validation and batching}\label{alg:bundler}
+\begin{singlespace}\small
+\begin{algorithmic}[1]
+\Function{Submit}{$op$}
+\State \textbf{reject} if the chain id or the wallet address is wrong
+\State \textbf{reject} if $\mathit{pk}[sender]\neq\mathrm{keccak}(op.pk)$ \Comment{read from the chain}
+\State \textbf{reject} if $(sender,nonce)$ was seen before \Comment{local early filter}
+\State \textbf{reject} if $op.nonce\neq \mathit{nonce}[sender]+\mathit{pending}(sender)$ \Comment{read from the chain}
+\State \textbf{reject} if ML-DSA.Verify$(op.pk,h,\sigma)$ fails \Comment{FIPS 204, native code}
+\State add $op$ to the queue
+\EndFunction
+\Function{Bundle}{}
+\State take $N$ operations and compute $d$ with Eq.~(\ref{eq:digest})
+\State $\pi\gets$ Groth16.Prove$(d,p,1)$
+\State send $\pi$, $N$ and the $N$ records to the wallet contract
+\EndFunction
+\end{algorithmic}
+\end{singlespace}
+\end{algorithm}
+
+\section{Wallet Contract}
+The bundler sends only a 128-byte record for each operation: sender, nonce, $\mathrm{keccak}(m)$ and $\mathrm{keccak}(pk)$. The signature itself never goes on-chain. Figure~\ref{fig:wallet} shows the checks. If one fails, the whole transaction reverts and all nonce updates are undone.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=4mm]
+\node[box] (s) {Receive proof, $N$ and $N$ records; check the length};
+\node[dec,below=of s] (n) {key hash and nonce match\\$\mathit{pk}[sender]$ and $\mathit{nonce}[sender]$?};
+\node[box,below=of n] (i) {Store $nonce+1$; recompute $h_i$ with \texttt{CHAINID} and \texttt{ADDRESS}};
+\node[dec,below=of i] (m) {more records?};
+\node[box,below=of m] (d) {Compute digest $d$; call verifier with $(d_{hi},d_{lo},p_{hi},p_{lo},1)$};
+\node[dec,below=of d] (p) {proof valid?};
+\node[box,below=of p] (a) {Accept the batch};
+\node[box,right=20mm of i] (r) {Revert:\\undo every\\nonce update};
+\draw[arr] (s)--(n); \draw[arr] (n)--node[lab,right]{yes}(i);
+\draw[arr] (i)--(m); \draw[arr] (m)--node[lab,right]{no}(d); \draw[arr] (d)--(p); \draw[arr] (p)--node[lab,right]{yes}(a);
+\draw[arr] (m.west) -- node[lab,above,pos=0.2]{yes} ++(-4.1,0) |- (n.west);
+\draw[arr] (n.east) -| node[lab,above,pos=0.2]{no} (r.north);
+\draw[arr] (p.east) -| node[lab,above,pos=0.2]{no} (r.south);
+\end{tikzpicture}
+\caption{Checks of the wallet contract for one batch.}\label{fig:wallet}
+\end{figure}
+
+\section{The Groth16 Circuit}\label{sec:circuit}
+The circuit works in the scalar field $\mathbb F_r$ of BN254. Table~\ref{tab:inputs} lists its five public inputs. The witness is $w=(s_1,\dots,s_5)$, and the relation is
+\begin{equation}\label{eq:rcur}
+R_{\mathrm{cur}}=\{(x,w): s_i=x_i^2 \text{ for } i=1,\dots,5,\ \text{and } v=1\}.
+\end{equation}
+This gives six constraints: five squares and one check of the flag.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Public inputs of the circuit and why each one is needed.}\label{tab:inputs}
+\begin{tabular}{@{}ll>{\raggedright\arraybackslash}p{9.4cm}@{}}
+\toprule
+Input & Value & Purpose \\
+\midrule
+$x_1=d_{hi}$ & high half of $d$ & The wallet computes $d$ itself, so $d$ must be public. \\
+$x_2=d_{lo}$ & low half of $d$ & A 256-bit hash does not fit into one field element (about 254 bits), so it is split into two halves of 128 bits. \\
+$x_3=p_{hi}$ & high half of $p$ & $p$ is the hash of the text \texttt{qevm.mldsa.verify}. It names the check that the prover claims to have done. \\
+$x_4=p_{lo}$ & low half of $p$ & In a zkVM design, $p$ would be the program identifier. \\
+$x_5=v$ & 1 & The claimed result, ``valid''. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Why the Squares Are There}
+The squares $s_i=x_i^2$ have \emph{no security purpose}. They only give every public input a simple constraint with a witness variable. The value $s_i$ is not secret and does not come from a signature. The proof is tied to its public inputs by the verifying key, not by the squares.
+
+\subsection{What the Proof Guarantees}
+\begin{itemize}
+\item \textbf{Guaranteed:} a proof made for $(d,p,1)$ is not valid for any other digest or program name. The wallet recomputes $d$, so an existing proof cannot be used for a changed batch.
+\item \textbf{Not guaranteed:} that any ML-DSA signature was checked. Neither the public key nor the signature is an input of the circuit. The flag $v=1$ is a claim of the prover, not a checked fact.
+\end{itemize}
+Because the proving key is public and the witness is trivial, \emph{anyone who has the proving key can prove any digest}. The receipt is therefore an integrity tag for the batch, not an authentication of the users. The correctness of the ML-DSA result rests on the honest bundler, which runs the full FIPS~204 verification before it asks for a proof.
+
+\lead{What the batch proof covers.}One proof covers one digest of $N$ ordered operation hashes. It does not prove $N$ signatures. It stops someone who reuses the proof with a reordered, shortened, extended or edited batch. It does not stop a dishonest submitter who edits the batch and proves it again.
+
+\subsection{Why We Still Use This Circuit}
+A wrapped zkVM proof with the same five inputs would cost the same to verify on-chain. The on-chain measurements in this report are therefore meaningful for the later, sound design. The proving \emph{times} are not, and we never use them in that way.
+
+\section{Replay Protection}\label{sec:replay}
+The \emph{exact same} operation cannot be executed twice. The wallet contract prevents this on-chain, as the last of four layers:
+\begin{enumerate}
+\item \textbf{Statement binding.} The proof is tied to $d$, and $d$ to every $h_i$.
+\item \textbf{Chain binding.} $h_i$ contains the chain id, which the wallet reads with \texttt{CHAINID}. A proof for another chain does not fit.
+\item \textbf{Contract binding.} $h_i$ contains the wallet address, which the wallet reads with \texttt{ADDRESS}.
+\item \textbf{Nonce consumption.} The wallet requires $\mathit{nonce}[sender]=nonce$ and then stores $nonce+1$. The old nonce can therefore never match again.
+\end{enumerate}
+Only the fourth layer stops the exact same operation, because a Groth16 proof can be re-randomised into new valid bytes for the same statement. The bundler also remembers operations it has seen, but this is only an early filter. In our tests, replays sent straight to the contract, without any bundler, are rejected.
+
+% ======================================================================
+\chapter{Implementation}
+
+\section{Software}
+The prototype is written in Rust, about 6,300 lines in a workspace of several crates (Figure~\ref{fig:crates}). The contracts are produced as EVM bytecode by a small assembler in the project, and they run on revm~\cite{revm}, an EVM implementation in Rust. Table~\ref{tab:status} states what is implemented and what is not.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\node[box,text width=3.3cm] (cli) at (-4.9,0) {\texttt{cli, rpc, web-ui}\\ commands, demo};
+\node[box,text width=3.6cm] (core) at (0,0) {\texttt{core}\\ experiments, security cases, baseline runner};
+\node[box,text width=3.3cm] (bun) at (4.9,0) {\texttt{bundler}\\ validation, batching};
+\node[box,text width=3.3cm] (cry) at (-4.9,-2.7) {\texttt{crypto}\\ ML-DSA-44, ECDSA};
+\node[box,text width=3.6cm] (zk) at (0,-2.7) {\texttt{zkvm}\\ prover interface,\\ signature check};
+\node[box,text width=3.3cm] (evm) at (4.9,-2.7) {\texttt{evm}\\ circuit, wallet, verifier, local chain};
+\draw[arr] (cli)--(core); \draw[arr] (core)--(bun); \draw[arr] (bun.south west)--(zk.north east);
+\draw[arr] (zk)--(cry); \draw[arr] (zk)--(evm);
+\end{tikzpicture}
+\caption[Main software modules.]{Main software modules. Arrows show the main dependencies.}\label{fig:crates}
+\end{figure}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Implementation status of each component.}\label{tab:status}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Component & Status \\
+\midrule
+ML-DSA-44 key generation, signing, verification & implemented, measured \\
+Off-chain verification in the bundler & implemented, measured \\
+Wallet: keys, nonces, hashes, digest & implemented, measured on revm \\
+Groth16 circuit (binding only) and verifier contract & implemented, measured on revm \\
+Batching & implemented, measured \\
+Native ML-DSA verifiers (third party) & executed on the same chain \\
+Native ML-DSA cost model & estimate, for reference only \\
+ML-DSA proven inside a zkVM & \textbf{future work} \\
+Testnet deployment & \textbf{future work} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+ML-DSA comes from the \texttt{pqcrypto-mldsa} crate~\cite{pqcryptomldsa}, which wraps PQClean. Groth16 uses arkworks~\cite{arkworks}. Accounts are registered by writing the key hash and the first nonce directly into the wallet's storage. This step is not part of any measurement.
+
+\section{The Executed Native Baseline}\label{sec:baselineimpl}
+Our first draft used an estimate of about 2.8M gas. It came from a model that multiplies cryptographic steps by opcode prices and executes nothing. We now ran real verifiers:
+\begin{enumerate}
+\item We took the Solidity contract \texttt{src/ZKNOX\_dilithium.sol} from ZKNox~\cite{zknox2026ethdilithium} at two fixed commits: the main branch (\texttt{f9f4fe1}) and the optimised branch \texttt{exp/packed-verifier} (\texttt{f85ca80}).
+\item We compiled both with solc~0.8.30 and deployed them on a local revm chain with the same Cancun rules as our wallet.
+\item We created 100 ML-DSA-44 keys, messages and signatures. For each one we registered the expanded key with \texttt{setKey} and sent two \texttt{verify} transactions, one valid and one tampered.
+\end{enumerate}
+The script \path{scripts/native-baseline.sh} performs these steps, with the code in \path{crates/core/src/native_baseline.rs}.
+
+\section{Experiment Flow}
+Each run creates $N$ new accounts and signs one operation per account. The timer then starts. The bundler verifies every signature, and the batch is authorised with one ECDSA signature (A1), $N$ proofs (A2) or one proof (A3). The timer stops when the wallet transactions have run on revm. Gas, times, peak memory and success are recorded. All 1,080 planned runs succeeded: 810 measured runs (A1 to A3) and 270 evaluations of the cost model (A0).
+
+\section{Verification}
+The project has 35 automated tests, and all of them pass. Of these, 15 test the wallet contract on revm, including replays, re-randomised proofs, rollback of failed batches and the known soundness gap. The others cover the EVM code (4), the prover (4), the bundler (3), the experiment code (2), and cryptography and data types (6). One test runs the \SecCases\ security cases of Appendix~\ref{app:cases}.
+
+The tests also taught us to simulate before sending. An invalid curve point in a proof uses up all the gas of the transaction, about 29M in our tests, so a bundler must test a batch before it submits it.
+
+% ======================================================================
+\chapter{Results and Discussion}
+
+\section{Gas per Operation and Batch Size}
+Figure~\ref{fig:gas} shows the main result, and Table~\ref{tab:a3} gives all nine batch sizes. A single operation costs \SingleOpGas\ gas. In a batch of 8 the cost falls to \BatchEightGas\ gas per operation, and in a batch of \BatchMaxN\ to \BatchMaxGas. The total gas of the batch still grows, from \TotalGasOne\ to \TotalGasMax\ gas, but much more slowly than the number of operations.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{loglogaxis}[width=0.97\textwidth,height=7.4cm,xlabel={batch size $N$},ylabel={gas per operation},
+ log basis x=2,grid=major,grid style={black!10},ymin=5000,ymax=2e7,xmin=0.85,xmax=300,
+ xtick={1,2,4,8,16,32,64,128,256},xticklabels={1,2,4,8,16,32,64,128,256},
+ legend columns=2,legend cell align=left,legend style={font=\footnotesize,draw=none,at={(0.5,-0.2)},anchor=north}]
+\addplot[cD,thick,dashdotted] coordinates {(1,\NativeExecMainRaw) (256,\NativeExecMainRaw)};
+\addlegendentry{A0$''$ native, main branch (executed)}
+\addplot[cD,very thick] coordinates {(1,\NativeExecRaw) (256,\NativeExecRaw)};
+\addlegendentry{A0$'$ native, optimised (executed)}
+\addplot[black!60,thick,dotted] table[x=n,y=gas_per_op,col sep=comma] {../revised/data/A0-native-model.csv};
+\addlegendentry{A0 native (cost model, not executed)}
+\addplot[cB,thick,mark=square*,mark options={solid}] table[x=n,y=gas_per_op,col sep=comma] {../revised/data/A2-groth16-per-op.csv};
+\addlegendentry{A2 one receipt per operation}
+\addplot[cA,very thick,mark=*,mark options={solid}] table[x=n,y=gas_per_op,col sep=comma] {../revised/data/A3-groth16-batch.csv};
+\addlegendentry{A3 Q-EVM, one receipt per batch}
+\addplot[cC,thick,mark=triangle*,mark size=2.6pt,mark options={solid}] table[x=n,y=gas_per_op,col sep=comma] {../revised/data/A1-attestation.csv};
+\addlegendentry{A1 bundler attestation}
+\end{loglogaxis}
+\end{tikzpicture}
+\caption[Gas per operation against batch size.]{Gas per operation against batch size, mean of \Repeats\ runs. Both axes are logarithmic. The 95\,\% confidence intervals are smaller than the markers.}\label{fig:gas}
+\end{figure}
+
+\begin{table}[htbp]
+\centering\small
+\caption[Q-EVM (A3) for all nine batch sizes.]{Q-EVM (A3) for all nine batch sizes. All values are measured, mean of \Repeats\ runs (heap: maximum). Times are in ms. Proof generation is for the binding circuit, not for ML-DSA.}\label{tab:a3}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{rrrrrrrr}
+\toprule
+$N$ & Total gas & Gas per & Proof & Proof check & EVM & End-to-end & Peak heap \\
+ & & operation & generation & (off-chain) & execution & (mean $\pm$ s.d.) & (MiB) \\
+\midrule
+\rows{tables/a3_main.tex}
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Where the Gas Goes}
+The total gas of a batch follows a straight line. A least-squares fit over the 270 runs of A3 gives
+\begin{equation}\label{eq:fit}
+G(N)\approx \FixedGas + \SlopeGas\,N ,
+\end{equation}
+and no run is more than \FitWorst\ gas away from it. Table~\ref{tab:split} splits both parts with the protocol prices. Most of the fixed part is the pairing check. Most of the part per operation is storage access for the key and the nonce. Batching can remove the first part but not the second, so the gas per operation cannot fall below about \SlopeGas\ with this wallet design. At $N=\BatchMaxN$ we are already close to that limit.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Split of the Q-EVM gas into a fixed part and a part per operation.}\label{tab:split}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Item & Gas \\
+\midrule
+\rows{tables/gas_split.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Comparison with Native Verification}
+Table~\ref{tab:native} shows the executed native verifiers. Both accepted all 100 valid signatures and rejected all 100 tampered ones.
+
+\begin{table}[htbp]
+\centering\small
+\caption[Executed native ML-DSA-44 verifiers.]{Executed native ML-DSA-44 verifiers on revm with Cancun rules (100 signatures; gas includes the base cost and calldata).}\label{tab:native}
+\input{../revised/tables/native_baseline.tex}\\[3pt]
+\footnotesize $^a$ZKNox \texttt{exp/packed-verifier}, commit \texttt{f85ca80}. $^b$ZKNox main, commit \texttt{f9f4fe1}.
+\end{table}
+
+We use the \emph{cheaper} verifier as the main baseline, because it is the least favourable one for us. Against the optimised verifier, Q-EVM saves \RedExecOne\,\% for one operation and \RedExecMax\,\% at $N=\BatchMaxN$. Against the main branch it saves \RedMainOne\,\% and \RedMainMax\,\%. The native verifiers also need a one-off \texttt{setKey} of about \SetKeyGas\ gas for each account. We do not count this in our favour.
+
+The cost model lies between the two real verifiers and is far from both. The single saving of 91.4\,\% in our first draft depended completely on that model. It is not used as a result in this report.
+
+\section{Ablation: What Each Mechanism Contributes}
+Table~\ref{tab:ablation} gives A1, A2 and A3 at all nine batch sizes. It separates the three mechanisms:
+\begin{itemize}
+\item \textbf{Off-chain verification} (A0$'$ to A1) gives the largest saving. One operation falls from \NativeExec\ to \AttestOneGas\ gas, but the bundler must be trusted completely.
+\item \textbf{The Groth16 receipt} (A1 to A2) \emph{adds} \GrothOverhead\ gas for one operation. It does not lower the cost. It prepares the interface for a proof that removes the trust in the bundler.
+\item \textbf{Batching} (A2 to A3) spreads the cost of the receipt. At $N=\BatchMaxN$, Q-EVM is only 845 gas per operation above the attestation.
+\end{itemize}
+With the present circuit, A3 and A1 have the same trust in the bundler. The receipt becomes worth its extra gas once the circuit also proves ML-DSA.
+
+\begin{table}[htbp]
+\centering\small
+\caption[A1, A2 and A3 at all nine batch sizes.]{A1, A2 and A3 at all nine batch sizes (measured, mean of \Repeats\ runs). The saving compares A3 with the executed native verifiers A0$'$ (\NativeExec\ gas) and A0$''$ (\NativeExecMain\ gas).}\label{tab:ablation}
+\begin{tabular}{@{}rrrrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{Gas per operation} & \multicolumn{2}{c}{Saving of A3 (\%)} & \multicolumn{3}{c}{End-to-end time (ms)} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(l){7-9}
+$N$ & A1 & A2 & A3 & to A0$'$ & to A0$''$ & A1 & A2 & A3 \\
+\midrule
+\rows{tables/all_sizes.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Time and Memory}
+Off-chain ML-DSA verification takes only about \MldsaVerifyMsPerOp\,ms for each signature. Proof generation stays between \ProveMsLow\ and \ProveMsHigh\,ms at every batch size, because the circuit has a fixed size. Checking the proof off-chain takes about 3\,ms. The end-to-end time is \EtoEMsOne\,ms for one operation and \EtoEMsMax\,ms for \BatchMaxN\ operations, which is \EtoEPerOpMax\,ms per operation.
+
+Figure~\ref{fig:latency} shows where the time goes. Up to $N=64$, proof generation takes more than half of it. For larger batches, the work for each operation becomes more important. The part ``other'' covers hashing, bookkeeping, the gas simulation before submission and the cost model that runs for every signature. Peak memory is at most \HeapMax\,MiB for A3. This includes the simulated chain, so it is an upper bound.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[ybar stacked,width=0.97\textwidth,height=6cm,bar width=17pt,ymin=0,ymax=95,
+ xlabel={batch size $N$},ylabel={time per batch [ms]},symbolic x coords={1,2,4,8,16,32,64,128,256},xtick=data,
+ ymajorgrids,grid style={black!10},axis lines*=left,
+ legend columns=2,legend cell align=left,legend style={font=\footnotesize,draw=none,at={(0.5,-0.22)},anchor=north,/tikz/every even column/.append style={column sep=8pt}}]
+\addplot[fill=cA,draw=white] table[x=n,y=prove,col sep=comma] {tables/latency_split.csv};
+\addplot[fill=cB,draw=white] table[x=n,y=evm,col sep=comma] {tables/latency_split.csv};
+\addplot[fill=cC,draw=white] table[x=n,y=mldsa,col sep=comma] {tables/latency_split.csv};
+\addplot[fill=black!35,draw=white] table[x=n,y=other,col sep=comma] {tables/latency_split.csv};
+\legend{Groth16 proof generation,EVM execution,ML-DSA verification,other}
+\end{axis}
+\end{tikzpicture}
+\caption{End-to-end time of Q-EVM (A3) split by task, mean of \Repeats\ runs.}\label{fig:latency}
+\end{figure}
+
+These times describe the \emph{current} prototype with the binding circuit. They must not be read as the time needed to prove ML-DSA.
+
+\section{Cost Moved Off-Chain}\label{sec:offchain}
+A sound receipt would need a proof of ML-DSA verification, and this cost moves from the chain to the prover. We did not measure it. Instead we treat the proving time for each signature, $t_{sig}$, as a parameter. One value is 12.4\,s, the projection of our first draft. It is an assumption and not a measurement. Another is the third-party result of 5.35\,s without the Groth16 step~\cite{kaspakii2026pqzkbench}.
+
+Table~\ref{tab:offchain} gives the saving in US dollars for each operation. It assumes an ether price of \EthUsd\,USD and a rented GPU machine at \ProverUsdHour\,USD per hour~\cite{aws2026g5pricing}. At 12.4\,s the proof would cost \ProverUsdPerOpProj\,USD, while the saved gas is worth \SavedUsdOneGwei\,USD at 1\,gwei. Proving would cost as much as it saves only at about \BreakEvenOneGwei\,s per signature at 1\,gwei, or \BreakEvenTenthGwei\,s at 0.1\,gwei.
+
+\begin{table}[htbp]
+\centering\small
+\caption[Projected net saving with a sound proof.]{\emph{Projected} net saving in USD per operation with a sound proof, at $N=\BatchMaxN$ and three gas prices, against the executed optimised verifier.}\label{tab:offchain}
+\input{../revised/tables/offchain_cost.tex}
+\end{table}
+
+Money is therefore not the difficulty. Delay is. One prover needs at least $N\,t_{sig}$ for a batch, so a larger batch saves gas but waits longer. With $P$ provers the wait is at least $\lceil N/P\rceil\,t_{sig}$. At 12.4\,s, a batch of \BatchMaxN\ operations waits \WaitOneProver\,minutes on one prover and \WaitSixteenProvers\,minutes on 16, without the Groth16 step. Only more provers or faster proving help.
+
+\section{Security Evaluation}\label{sec:security}
+We ran \SecCases\ cases through the real bundler and the real wallet contract. They cover valid batches (3 cases), invalid signatures (9), modified operations (6), key binding (2), replays (8), altered batches (7), invalid proofs (9) and one negative control. Appendix~\ref{app:cases} lists every case with the check that decides it, the expected outcome and the actual outcome. All \SecPass\ cases behaved as expected: 9 were accepted and 36 were rejected.
+
+Three results deserve attention:
+\begin{itemize}
+\item \textbf{Replay.} An identical wallet transaction, sent again straight to the contract (S27), and the same batch with a re-randomised proof (S28) are both rejected by the on-chain nonce. A separate test shows that even a completely new proof for an executed operation is rejected.
+\item \textbf{Altered batches.} Reordering, dropping or adding operations (S29 to S31) changes the digest, so the proof fails. A duplicated operation (S32) is already stopped by its nonce, and a wrong length (S33, S34) by the length check.
+\item \textbf{Negative control.} In S45 the operation has \emph{no signature at all}, and the proof is made directly with the public proving key. The wallet \emph{accepts} it. This is the gap described in Section~\ref{sec:trust}. After a zkVM proof is added, this case must be rejected.
+\end{itemize}
+
+\section{Changes from the First Draft}
+After the review of our first draft we checked every claim again. Table~\ref{tab:outcomes} compares what the draft said with what we found.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Claims of the first draft and outcomes in this work.}\label{tab:outcomes}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{9.1cm}@{}}
+\toprule
+First draft & Outcome in this work \\
+\midrule
+Native ML-DSA: 2.8M gas & \NativeExec\ and \NativeExecMain\ gas, executed, not modelled. \\
+Q-EVM saves 91.4\,\% & \RedExecOne\,\% at $N=1$ and \RedExecMax\,\% at $N=\BatchMaxN$, against the cheaper executed verifier. \\
+About 2,900 gas per operation after batching & Not reached. \BatchMaxGas\ gas at $N=\BatchMaxN$. The draft left out storage and calldata. \\
+Proving takes 12.4\,s and 1,842,500 cycles & Not reproducible from our code. 12.4\,s is used only as an assumed value in Section~\ref{sec:offchain}. \\
+ML-DSA is proven by a zkVM & Not implemented. The receipt binds the batch, and the bundler verifies ML-DSA. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+\noindent\textbf{When does Q-EVM help?} If an honest bundler is acceptable, it helps from the first operation. The saving grows quickly with the batch: at $N=8$ the cost is already about 32 times lower than that of the optimised native verifier.
+
+\lead{Attestation or receipt?}With the present circuit, a bundler signature (A1) is cheaper and gives the same trust. The receipt is an investment in the later, sound design. This investment is small for large batches but large for single operations.
+
+\lead{Is the result repeatable?}We compared two complete runs, made on 15~November and 12~December 2026. Gas differed by at most \RepeatGas\ gas per operation. The end-to-end times of the second run were \RepeatTimeLow\ to \RepeatTimeHigh\,\% longer. Containers of another project were open on the same laptop during that run, which may explain part of this. The gas results are reliable; the absolute times are only indicative.
+
+\section{Limitations}
+\begin{itemize}
+\item The bundler is trusted for the validity of ML-DSA signatures.
+\item Groth16 on BN254 is itself not quantum-safe, and our setup is made by one party from a fixed seed. It is only for development. Quantum resistance comes from the ML-DSA keys and the honest bundler.
+\item Gas is measured with Cancun rules. The later calldata price floor (EIP-7623~\cite{eip7623}) is not applied. A real deployment must also respect the limit of $2^{24}$ gas for one transaction (EIP-7825~\cite{eip7825}).
+\item The times come from a container on one laptop, not from a public network.
+\item Account registration, call-data execution and fee payment are not measured.
+\end{itemize}
+
+% ======================================================================
+\chapter{Conclusion and Future Work}
+
+\section{Conclusion}
+This project built and measured an account abstraction layer that lets Ethereum accounts use ML-DSA-44 keys without a hard fork. Moving the signature check off-chain and accepting a batch with one Groth16 receipt lowers the cost from \NativeExec\ gas, the cheaper native verifier we executed, to \SingleOpGas\ gas for one operation and \BatchMaxGas\ gas per operation in a batch of \BatchMaxN.
+
+The wallet contract enforces the registered key and the nonce by itself, so an operation cannot run twice, even if an attacker can create new proofs. The main limit is equally clear. The receipt does not prove that the signatures were valid, and the bundler must be trusted for this.
+
+The study also taught us to measure the baseline and not only our own system, and to state exactly what a proof proves. The natural next step is a sound proof of ML-DSA verification. Our analysis suggests that it would be affordable, and that its delay would decide where Q-EVM can be used.
+
+\section{Future Work}\label{sec:future}
+\begin{enumerate}
+\item \textbf{Sound proof in a zkVM.} Run FIPS~204 verification inside RISC~Zero or SP1 on a Linux machine with at least 32\,GB of memory. Measure cycles, proving time, Groth16 wrapping time and memory, and repeat the ablation. Case S45 must then be rejected. The repository contains a step-by-step plan.
+\item \textbf{Newer gas rules.} Repeat all measurements with the Prague rules, which change the price of calldata.
+\item \textbf{A dedicated ML-DSA circuit}, which could be proven faster than a general zkVM.
+\item \textbf{Recursive aggregation} of several batch receipts into one.
+\item \textbf{A safer setup}, either with many parties or with a proof system that needs no trusted setup.
+\item \textbf{Testnet deployment} to measure real inclusion delay.
+\item \textbf{Several independent provers}, so that one failure does not stop the service.
+\end{enumerate}
+
+% ======================================================================
+\appendix
+\chapter{Parameters and Environment}
+Table~\ref{tab:params} lists all parameters. The experiments start each account at nonce~1, like an account that has been used before. The security cases start at nonce~0. The first change of a storage slot from zero costs more, which is why accepted single operations in the security tests use about 268,000 gas and not \SingleOpGas.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Complete parameter set of the reported experiments.}\label{tab:params}
+\begin{singlespace}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{5cm}>{\raggedright\arraybackslash}p{9.3cm}@{}}
+\toprule
+Parameter & Value \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Cryptography}}\\
+Signature scheme & ML-DSA-44, FIPS 204, pure mode, empty context \\
+ML-DSA library & \texttt{pqcrypto-mldsa} 0.1.2 (PQClean) \\
+Proof system & Groth16 on BN254, \texttt{ark-groth16} 0.4.0, \texttt{ark-bn254} 0.4.0 \\
+Circuit & 5 public inputs, 5 witness variables, 6 constraints \\
+Setup & one party, fixed development seed \texttt{0x5145564d} \\
+ECDSA library (A1) & \texttt{k256} 0.13.4 \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Chain}}\\
+EVM & revm 14.0.3, Cancun rules, chain id 1 \\
+Transaction gas limit & 30,000,000 \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Experiment}}\\
+Batch sizes & 1, 2, 4, 8, 16, 32, 64, 128, 256 \\
+Runs & 3 warm-up (discarded), \Repeats\ kept per point \\
+Operations per account & 1, with nonce 1 \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Native baseline}}\\
+Compiler & solc 0.8.30, target Cancun \\
+Optimised verifier & commit \texttt{f85ca80}, \texttt{-{}-via-ir -{}-optimize-runs 1000000} \\
+Main-branch verifier & commit \texttt{f9f4fe1}, \texttt{-{}-optimize-runs 10000} \\
+Signatures & 100 valid and 100 tampered per verifier \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Machine}}\\
+Processor and memory & AMD Ryzen 5 5500U, 6 cores, 12 threads; 8\,GB RAM; no NVIDIA GPU \\
+System & Windows 11 host; Debian 12 container with about 1.9\,GB RAM \\
+Compiler & Rust 1.100.0 \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Cost assumptions} (Section~\ref{sec:offchain})}\\
+Ether price & \EthUsd\,USD \\
+Prover price & \ProverUsdHour\,USD per hour (AWS g5.xlarge, on demand) \\
+\bottomrule
+\end{tabular}
+\end{singlespace}
+\end{table}
+
+\chapter{Reproducing the Study}\label{app:repro}
+The code, the results and the scripts are available in the project repository~\cite{qevmrepo} under the Apache-2.0 licence. Docker, Python and Git are needed. All software runs in a pinned Docker image. The results were produced from a clean copy of commit \texttt{eaf8669}, and scripts generate the result tables. Table~\ref{tab:files} shows where each result is stored.
+
+\begin{lstlisting}
+# build and test
+scripts/dev.sh cargo test --workspace
+scripts/dev.sh cargo build --release -p qevm-cli
+
+# the 45 security cases
+scripts/dev.sh /target/release/qevm-cli security-report \
+               --out results/security.md
+
+# batch sweep and ablation, about 18 minutes on our laptop
+scripts/dev.sh /target/release/qevm-cli experiment \
+               --repeats 30 --warmup 3 --out results/<date>
+
+# executed native baselines
+scripts/native-baseline.sh
+
+# tables of the paper and of this report
+python scripts/make_paper_tables.py results/<date>
+python scripts/make_report_tables.py results/<date> results/2026-11-15
+\end{lstlisting}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Where each result is stored.}\label{tab:files}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{8.9cm}@{}}
+\toprule
+Result & File \\
+\midrule
+Every single run & \path{results/2026-12-12/runs.csv} \\
+Means for all batch sizes & \path{results/2026-12-12/summary.csv} \\
+Readable tables, all runs & \path{results/2026-12-12/full-tables.md} \\
+Environment and commit & \path{results/2026-12-12/env.json} \\
+Security cases & \path{results/security.md} \\
+Native baseline, optimised & \path{results/native-baseline-packed/baseline.csv} \\
+Native baseline, main branch & \path{results/native-baseline/baseline.csv} \\
+Circuit and replay specification & \path{docs/circuit-spec.md} \\
+Plan for the zkVM proof & \path{docs/future-work-zkvm-linux.md} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\chapter{All Security Cases}\label{app:cases}
+Table~\ref{tab:cases} lists all \SecCases\ cases. ``Op'' stands for operation, and ``control'' marks a valid input that must be accepted. The third column names the part of the system that decides the case. The exact input bytes and the full program output of every case are in \path{results/security.md}. S45 is the negative control: it is accepted because of the known gap of Section~\ref{sec:trust}.
+
+\begin{singlespace}
+\setlength{\tabcolsep}{4pt}\small
+\begin{longtable}{@{}l>{\raggedright\arraybackslash}p{6.6cm}lll@{}}
+\caption{All \SecCases\ security and correctness cases.}\label{tab:cases}\\
+\toprule
+ID & Case & Decided by & Expected & Actual \\
+\midrule
+\endfirsthead
+\multicolumn{5}{@{}l}{\textbf{Table \thetable} (continued)}\\
+\toprule
+ID & Case & Decided by & Expected & Actual \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\rows{tables/security_cases.tex}
+\end{longtable}
+\end{singlespace}

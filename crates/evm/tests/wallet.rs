@@ -261,6 +261,39 @@ fn soundness_gap_trivial_circuit_accepts_unverified_statement() {
     );
 }
 
+/// The same operation cannot execute twice even if the attacker can make a new,
+/// independent proof for it: the nonce lives in the wallet's storage.
+#[test]
+fn fresh_proof_cannot_replay_an_executed_op() {
+    let f = fixture();
+    let ops = f.ops(1, 1, 0);
+    let digest = f.digest(WalletKind::Groth16, &ops);
+    let st = ReceiptStatement { digest, program: f.program };
+    let first = f.keys.prove(&st, 5).expect("prove");
+    let second = f.keys.prove(&st, 6).expect("prove");
+    assert_ne!(proof_bytes(&first), proof_bytes(&second));
+    assert!(f.send(WalletKind::Groth16, &wallet_calldata(proof_bytes(&first), &ops)));
+    assert_eq!(f.chain.nonce(WalletKind::Groth16, &ops[0].sender), 1, "nonce consumed on-chain");
+    assert!(f.chain.measure_verify(&second).expect("call").success, "the second proof itself is valid");
+    assert!(!f.send(WalletKind::Groth16, &wallet_calldata(proof_bytes(&second), &ops)));
+    assert_eq!(f.chain.nonce(WalletKind::Groth16, &ops[0].sender), 1);
+}
+
+/// Second consequence of finding C1: an existing proof does not cover an edited
+/// op, but anyone with the public proving key can prove the edited op again.
+/// So the proof detects modification; it does not stop a malicious submitter.
+/// Must flip to rejected, like the test above it, once ML-DSA is proven.
+#[test]
+fn soundness_gap_edited_op_with_a_new_proof_is_accepted() {
+    let f = fixture();
+    let ops = f.ops(2, 1, 0);
+    let old_proof = f.proof_for_digest(f.digest(WalletKind::Groth16, &ops));
+    let mut edited = ops.clone();
+    edited[0].call_data_hash = keccak(b"attacker's call data"); // never signed by the user
+    assert!(!f.send(WalletKind::Groth16, &wallet_calldata(&old_proof, &edited)), "old proof must not cover the edit");
+    assert!(f.send(WalletKind::Groth16, &f.groth16_calldata(&edited)), "documented gap: re-proving the edit works");
+}
+
 /// A G2 point that is on the twist curve but outside the prime-order subgroup
 /// must be rejected by the pairing precompile (EIP-197) and off-chain.
 #[test]
